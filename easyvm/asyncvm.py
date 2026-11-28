@@ -337,10 +337,30 @@ class AsyncEasyVM:
             if not missing:
                 step.note("found %r" % (" ".join(wanted)[:80],))
                 return frame
-            # EVERY POLL IS PRINTED, because "which page is it on" is the one question a person
-            # watching a 40-minute install has - and the OCR text is the answer, not a percentage.
-            step.note("waiting for %r; screen said %r"
-                      % (missing, text.strip()[:160].replace("\n", " | ")))
+            # EVERY POLL IS PRINTED, BUT ONLY WHEN IT SAYS SOMETHING NEW.
+            #
+            # MEASURED on the pearos install (run 46189143818): the wait for `All done.` printed
+            #
+            #     [21:09:23] waiting for ['all', 'done']; screen said ''
+            #     [21:09:28] waiting for ['all', 'done']; screen said ''
+            #
+            # every five seconds for thirty minutes - 360 identical lines of nothing, which pushes the
+            # lines that matter out of a 60k check-run window. A screen with NO TEXT is the normal state
+            # of a progress page, and repeating it is not information.
+            #
+            # SO A REPEATED OBSERVATION IS NOT REPRINTED, and every eighth one is, so a long empty
+            # stretch still shows a heartbeat rather than looking dead.
+            seen = text.strip()[:160].replace("\n", " | ")
+            if seen != getattr(step, "_last_screen", None):
+                step._last_screen = seen
+                self._polls_since_line = 0
+                step.note("waiting for %r; screen said %r" % (missing, seen))
+            else:
+                self._polls_since_line = getattr(self, "_polls_since_line", 0) + 1
+                if self._polls_since_line >= 8:
+                    self._polls_since_line = 0
+                    step.note("still waiting for %r (%d polls, screen unchanged)"
+                              % (missing, 8))
             await step.sleep(poll)
 
     async def wait_screen_like(self, step: _Budget, reference: str,
