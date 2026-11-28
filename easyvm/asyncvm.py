@@ -285,7 +285,19 @@ class AsyncEasyVM:
                           "fps": int(fps)})
 
     async def stop_recording(self) -> Recording:
-        doc = await self._post({"command": "stoprecording"})
+        """Stop the sampler and wait for the mp4 to be ENCODED.
+
+        THE WAIT IS THE WORK: the daemon closes its ffmpeg, which writes the video's index, and on a
+        twenty-minute recording that is minutes rather than the session's 30-second request budget.
+        MEASURED on the pearos install (run 46192210178):
+
+            [21:57:27] === recording not stopped: the daemon did not answer 'stoprecording' in 30s
+
+        on a recording that was forty minutes long - the request was answered, just not in thirty
+        seconds, so the mp4 was left encoding and this side gave up on it. The encode finishes either
+        way; what was lost is knowing where the file is.
+        """
+        doc = await self._post({"command": "stoprecording"}, timeout=600)
         rec = doc.get("recording") or {}
         return Recording(path=rec.get("path", ""), frames=int(rec.get("frames") or 0),
                          seconds=float(rec.get("seconds") or 0))
