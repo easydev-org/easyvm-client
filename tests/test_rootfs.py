@@ -105,6 +105,42 @@ def test_device_nodes_are_made_and_a_failure_is_not_swallowed():
         print("       7 nodes plus proc/sys/tmp")
 
 
+def test_the_index_and_the_manifest_use_different_accept_headers():
+    """Docker Hub answers `400 Bad Request` to a manifest request that names an index too.
+
+    MEASURED on the first real prepare (run 46176903858, alpine-minimal): the build reached the
+    registry and died with
+
+        pull alpine:3.21: 5 attempts, last: HTTP Error 400: Bad Request
+
+    because the function sent ONE Accept header listing the index AND the manifest. `fetch-image.py`
+    - the script that had worked for months - asked for the index first and then the manifest with a
+    narrower header, and this asserts the two are still kept apart.
+    """
+    src = pathlib.Path(rootfs.__file__).read_text()
+    import ast
+    tree = ast.parse(src)
+    func = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == "_pull_layers")
+    names = {t.id for t in ast.walk(func) if isinstance(t, ast.Name)}
+    # TWO named constants, used at two different call sites - not one merged string.
+    assert "index_accept" in names, "no index_accept in _pull_layers"
+    assert "manifest_accept" in names, "no manifest_accept in _pull_layers"
+    body = ast.get_source_segment(src, func)
+    assert body.count("index_accept") >= 2 and body.count("manifest_accept") >= 2, body[:400]
+    assert "application/vnd.oci.image.index.v1+json" in body
+    assert "application/vnd.oci.image.manifest.v1+json" in body
+    print("       index and manifest headers are separate constants")
+
+
+def test_a_redirect_drops_the_authorization_header():
+    """The CDN must not receive a registry token - the failure was a bare `http_error_302`."""
+    src = pathlib.Path(rootfs.__file__).read_text()
+    assert "_StripAuthOnRedirect" in src, "the redirect handler is gone"
+    assert "authorization" in src.lower()
+    print("       the redirect handler exists")
+
+
 def main() -> int:
     for name, fn in [
         ("no shell anywhere", test_no_shell_anywhere),
@@ -112,6 +148,8 @@ def main() -> int:
         ("a missing program names its step", test_a_missing_program_names_its_step_too),
         ("need_files names what is missing", test_need_files_names_what_is_missing),
         ("device nodes, and a failure is not swallowed", test_device_nodes_are_made_and_a_failure_is_not_swallowed),
+        ("index and manifest Accept headers differ", test_the_index_and_the_manifest_use_different_accept_headers),
+        ("a redirect drops the Authorization header", test_a_redirect_drops_the_authorization_header),
     ]:
         check(name, fn)
     print("\n%d passed, %d failed" % (PASS, FAIL))

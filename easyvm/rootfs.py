@@ -49,6 +49,29 @@ __all__ = ["BuildError", "run", "log", "pull_image", "unpack_image", "device_nod
            "chroot", "mke2fs_image", "to_qcow2", "need_files"]
 
 
+class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect WITHOUT the Authorization header.
+
+    MEASURED on CI, in the script this replaces: a blob request answers 302 to a CDN host, and
+    urllib's default handler carries the original headers across - so the CDN receives a Docker Hub
+    bearer token for a URL that is not Docker Hub. The failure is a bare `http_error_302` traceback
+    with no status line, which reads like a broken registry.
+
+    THE TOKEN IS SCOPED TO THE REGISTRY and must not leave it; the CDN URL is already signed.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+        return new
+
+
+_opener = urllib.request.build_opener(_StripAuthOnRedirect)
+
+
 class BuildError(RuntimeError):
     """A build step failed. Carries the step's name so a caller prints one sentence."""
 
@@ -135,40 +158,57 @@ def pull_image(reference: str, dest: pathlib.Path, *, attempts: int = 5,
 def _pull_layers(registry: str, repository: str, tag: str, dest: pathlib.Path) -> None:
     """Fetch an image's layers and concatenate them - the filesystem, in order.
 
-    THE LAYERS ARE A UNION, and for a root filesystem the simplest correct reading of that is
-    "apply them in order", which for a tar stream is "concatenate": a later layer's file replaces an
-    earlier one at extract time. That is what the shell version did with `cat`, and it is what this
-    does - without a shell.
+    FOUR REQUESTS, AND EACH ACCEPT HEADER IS DIFFERENT. That is not fussiness: Docker Hub answers
+    `400 Bad Request` to a manifest request whose Accept names an index AND a manifest at once, which
+    is exactly the bug this function had on its first real run (46176903858, alpine-minimal). The
+    original `fetch-image.py` asked for the INDEX first and then the MANIFEST with a narrower header,
+    and this does the same - with the two headers kept apart, in named constants.
     """
     import json
 
+    index_accept = ("application/vnd.oci.image.index.v1+json,"
+                    "application/vnd.docker.distribution.manifest.list.v2+json")
+    manifest_accept = ("application/vnd.oci.image.manifest.v1+json,"
+                       "application/vnd.docker.distribution.manifest.v2+json")
+
     token_url = ("https://auth.docker.io/token?scope=repository:%s:pull&service=registry.docker.io"
                  % repository)
-    with urllib.request.urlopen(token_url, timeout=60) as r:
+    with _opener.open(token_url, timeout=60) as r:
         token = json.loads(r.read())["token"]
-    headers = {"Authorization": "Bearer " + token,
-               "Accept": "application/vnd.oci.image.manifest.v1+json, "
-                         "application/vnd.docker.distribution.manifest.v2+json, "
-                         "application/vnd.docker.distribution.manifest.list.v2+json, "
-                         "application/vnd.oci.image.index.v1+json"}
+    base = "https://%s/v2/%s" % (registry, repository)
 
-    def get(path: str) -> bytes:
-        req = urllib.request.Request("https://%s/v2/%s%s" % (registry, repository, path),
-                                     headers=headers)
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return r.read()
+    def get(path: str, accept: str) -> bytes:
+        req = urllib.request.Request(base + path,
+                                     headers={"Authorization": "Bearer " + token,
+                                              "Accept": accept})
+        return _opener.open(req, timeout=180).read()
 
-    manifest = json.loads(get("/manifests/" + tag))
-    # A MULTI-ARCH MANIFEST NAMES OTHER MANIFESTS; take the first linux/amd64 one.
-    if "manifests" in manifest:
-        digest = next(m["digest"] for m in manifest["manifests"]
-                      if m.get("platform", {}).get("architecture") == "amd64") 
-        manifest = json.loads(get("/manifests/" + digest))
+    # 1. THE INDEX, WHICH MAY NOT BE THERE. A single-platform image answers with a manifest instead,
+    #    and the shape is decided by whether `manifests` is present - not by trying twice.
+    body = get("/manifests/" + tag, index_accept)
+    doc = json.loads(body)
+    if "manifests" in doc:
+        digest = next((m["digest"] for m in doc["manifests"]
+                       if m.get("platform", {}).get("architecture") == "amd64"
+                       and m.get("platform", {}).get("os") == "linux"), None)
+        if not digest:
+            raise BuildError("pull %s:%s" % (repository, tag), "no linux/amd64 manifest")
+    else:
+        digest = tag
+        doc = None
 
+    # 2. THE MANIFEST, WITH THE NARROWER HEADER.
+    if doc is None:
+        manifest = json.loads(body)
+    else:
+        manifest = json.loads(get("/manifests/" + digest, manifest_accept))
+
+    # 3. THE LAYERS, IN ORDER. For a filesystem tar, "apply in order" is "concatenate": a later
+    #    layer's file replaces an earlier one at extract time, which is what the shell version did
+    #    with `cat`.
     with open(dest, "wb") as out:
         for layer in manifest["layers"]:
-            blob = get("/blobs/" + layer["digest"])
-            out.write(blob)
+            out.write(get("/blobs/" + layer["digest"], manifest_accept))
 
 
 # ---------------------------------------------------------------------- the tree
