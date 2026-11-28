@@ -18,7 +18,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from easyvm import EasyVM, EasyVMError  # noqa: E402
+from easyvm import EasyVM, EasyVMError, SSH  # noqa: E402
 from fake_daemon import FakeDaemon  # noqa: E402
 
 
@@ -94,7 +94,7 @@ def test_recording_round_trip(vm, daemon):
 
 
 def test_ssh_returns_status_and_output(vm):
-    r = vm.ssh("uname -a")
+    r = vm.ssh("uname -a", ssh=SSH("vmuser", "admin1"))
     assert r.ok and "Linux" in r.output
 
 

@@ -23,6 +23,8 @@ import os
 import pathlib
 import sys
 
+from easyvm import SSH
+
 # `file=disk.qcow2` IS REWRITTEN TO AN ABSOLUTE PATH, and the reason is measured: with
 # `overlay=False` the daemon passes `args` through untouched, and qemu resolves a relative `file=`
 # against the daemon's own working directory. A walk could rely on that; a Python script that also
@@ -65,7 +67,11 @@ def run(vm, work: pathlib.Path) -> None:
 
     # THE RECORDING IS THE DAEMON'S, AND IT STARTS BEFORE THE MACHINE DOES so the boot is in it.
     # A seed that failed somewhere before launch is exactly the case a video is wanted for.
-    vm.launch(disk=str(disk), args=ubuntu_args(str(disk)), overlay=False, timeout_sec=900)
+    # THE CREDENTIALS ARE THE STAGE'S, SENT ON EVERY CALL. The daemon has no account of its own;
+    # the `ssh=` on `launch` is only so the readiness probe can answer `state()["ssh_ready"]`.
+    creds = SSH(user=os.environ.get("user", "vmuser"),
+                password=os.environ.get("password", "admin1"))
+    vm.launch(disk=str(disk), args=ubuntu_args(str(disk)), overlay=False, timeout_sec=900, ssh=creds)
     vm.start_recording(str(video))
 
     try:
@@ -74,23 +80,23 @@ def run(vm, work: pathlib.Path) -> None:
         # allowed, while the host diagnosis at the moment it gave up showed the port OPEN.
         vm.wait_ssh(timeout=1500)
 
-        kernel = vm.ssh("uname -a")
+        kernel = vm.ssh("uname -a", ssh=creds)
         assert kernel.ok, "uname failed: %s" % kernel.output
         assert "Linux" in kernel.output, "not a Linux guest: %r" % kernel.output
 
-        who = vm.ssh("id -un")
+        who = vm.ssh("id -un", ssh=creds)
         assert who.ok and who.output.strip() == "vmuser", \
             "the session is not vmuser: %r" % who.output
 
-        boot = vm.ssh("hostname")
+        boot = vm.ssh("hostname", ssh=creds)
         print("guest: %s / %s" % (boot.output.strip(), kernel.output.split()[2]))
 
         # POWER OFF OVER SSH, AND WAIT FOR THE MACHINE TO BE GONE. A stage that stops at
         # `poweroff` and returns leaves qemu holding /dev/kvm for the next leg.
-        password = os.environ.get("password", "admin1")
         # THE `%s` INSIDE `printf '%s\n'` IS LITERAL. `%`-formatting this line needs the first one
         # escaped, which reads as a typo; concatenation is unambiguous.
-        vm.ssh("printf '%s\\n' '" + password + "' | sudo -S -p '' poweroff", timeout=300)
+        vm.ssh("printf '%s\\n' '" + creds.password + "' | sudo -S -p '' poweroff",
+               ssh=creds, timeout=300)
         vm.wait_stopped(timeout=300)
     finally:
         rec = vm.stop_recording()

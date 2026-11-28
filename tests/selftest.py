@@ -17,7 +17,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-from easyvm import EasyVM, EasyVMError
+from easyvm import EasyVM, EasyVMError, SSH
 from fake_daemon import FakeDaemon
 
 PASS = 0
@@ -112,12 +112,13 @@ def main() -> int:
             assert rec.path == "/work/run.mp4" and rec.frames == 42
 
         def ssh_returns_status_and_output():
-            r = vm.ssh("uname -a")
+            r = vm.ssh("uname -a", ssh=SSH("vmuser", "admin1"))
+            assert d.calls[-1]["ssh"]["user"] == "vmuser", "credentials must be on the wire"
             assert r.ok and "Linux" in r.output
 
         def poweroff_stops_the_machine():
             d.state["ssh_ready"] = True
-            vm.ssh("printf '%s\\n' 'admin1' | sudo -S -p '' poweroff")
+            vm.ssh("printf '%s\\n' 'admin1' | sudo -S -p '' poweroff", ssh=SSH("vmuser", "admin1"))
             assert d.state["qemu"]["running"] is False
 
         def no_hidden_retry():

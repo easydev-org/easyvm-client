@@ -37,17 +37,36 @@ import os
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
-__all__ = ["EasyVM", "EasyVMError", "Frame", "CommandResult", "Recording"]
+__all__ = ["EasyVM", "EasyVMError", "Frame", "CommandResult", "Recording", "SSH"]
 
 __version__ = "0.1.0"
 
 
 class EasyVMError(RuntimeError):
     """The daemon refused a request, or a wait ran out of time."""
+
+
+@dataclass
+class SSH:
+    """Who to log in as, for ONE call.
+
+    THE DAEMON KEEPS NO ACCOUNT. Every `ssh()` carries the user and the password, and the daemon
+    dials and closes. That is a deliberate trade: a password that outlives its request is a
+    credential the daemon could authenticate a request nobody sent with, and this package's whole
+    point is that the control layer is explicit.
+    """
+
+    user: str = "vmuser"
+    password: str = "admin1"
+    port: int = 2222
+
+    def as_json(self) -> dict[str, Any]:
+        return {"user": self.user, "password": self.password, "port": self.port}
 
 
 @dataclass
@@ -91,11 +110,19 @@ class Frame:
         return {w.lower() for w in wanted} <= self.words(rect)
 
     def similar_to(self, reference: str, rect: Sequence[int] | None = None,
-                   threshold: float = 0.95) -> float:
-        """Mean structural similarity against a reference PNG, 0..1.
+                   threshold: float = 0.95, max_diff: float | None = None) -> float:
+        """How much this frame looks like a reference PNG: 1.0 is identical, 0 is maximally different.
 
-        A DIFFERENT QUESTION FROM OCR, and the engine conflated them: `check mode: like` compared
-        pixels and `check mode: text` read words, and a walk that needed both needed two steps.
+        THE METRIC IS MEAN ABSOLUTE DIFFERENCE, normalised. Stated plainly because "similarity" has
+        a dozen definitions and a caller must know which one it got: this one is a per-pixel average,
+        so it is stable against small brightness drift and NOT against movement - a screen that
+        shifted one pixel scores much lower than one that merely dimmed.
+
+        `max_diff` CATCHES THE LOCAL FAULT THE AVERAGE HIDES. A 1920x1080 screen with one 40x40
+        error dialog in a corner barely moves the mean, so `threshold=0.98` still passes. When
+        `max_diff` is given, the fraction of pixels differing by more than `max_diff * 255` must not
+        exceed 1%, and failing that raises `EasyVMError` naming the fraction - a passed threshold is
+        not a passed picture.
         """
         from PIL import Image
         import numpy as np
@@ -110,9 +137,19 @@ class Frame:
             b = b.resize(a.size)
         av = np.asarray(a, dtype=np.float64)
         bv = np.asarray(b, dtype=np.float64)
-        # Mean absolute difference, normalised: 1.0 is identical. Stated plainly because
-        # "similarity" has a dozen definitions and a caller must know which one it got.
-        return float(1.0 - (np.abs(av - bv).mean() / 255.0))
+        diff = np.abs(av - bv)
+        score = float(1.0 - (diff.mean() / 255.0))
+
+        if max_diff is not None:
+            # THE SHARE OF PIXELS THAT DIFFER BY MORE THAN max_diff OF FULL SCALE. 1% is the budget:
+            # enough for a cursor and a clock digit, not enough for a dialog box.
+            bad = float((diff > max_diff * 255.0).mean())
+            if bad > 0.01:
+                raise EasyVMError(
+                    "the screen matches %s on average (%.3f) but %.1f%% of its pixels differ by "
+                    "more than %.0f%% - a local fault the average hid"
+                    % (reference, score, bad * 100.0, max_diff * 100.0))
+        return score
 
 
 @dataclass
@@ -139,9 +176,14 @@ class EasyVM:
     machine that does both; the daemon serialises and this class does not try to.
     """
 
-    def __init__(self, base: str = "http://127.0.0.1:8080", timeout: float = 30.0):
+    def __init__(self, base: str = "http://127.0.0.1:8080", timeout: float = 30.0,
+                 ssh: "SSH | None" = None):
         self.base = base.rstrip("/")
         self.timeout = timeout
+        # THE DEFAULT CREDENTIALS ARE THE CLIENT'S, NOT THE DAEMON'S. A script that drives a dozen
+        # commands against one guest may set them once here; the daemon still receives them on every
+        # request and still keeps none of them.
+        self.ssh_default = ssh
 
     # ------------------------------------------------------------------ transport
 
@@ -172,7 +214,7 @@ class EasyVM:
     # ------------------------------------------------------------------ the machine
 
     def launch(self, disk: str, args: Sequence[str], overlay: bool = True,
-               timeout_sec: int = 900) -> dict[str, Any]:
+               timeout_sec: int = 900, ssh: "SSH | None" = None) -> dict[str, Any]:
         """Start a machine. `args` is the WHOLE qemu argv, flat, one element per token.
 
         NO ARGUMENT IS DERIVED. `-m`, `-smp`, the firmware, the NIC model and the tablet are the
@@ -182,11 +224,18 @@ class EasyVM:
         `overlay` is the one thing the daemon does: when true it puts a throwaway qcow2 diff in
         front of `disk` and rewrites the `file=` that names it, so a failed run cannot leave a
         published disk half-written.
+
+        `ssh` IS OPTIONAL AND IS ONLY FOR THE DAEMON'S READINESS PROBE. The daemon does not keep an
+        account - every `ssh()` call carries its own - so this exists so that `state()["ssh_ready"]`
+        can answer without the caller running commands. Without it, poll with `ssh()`.
         """
         if not args:
             raise ValueError("launch needs `args`: the qemu argument vector, flat")
-        return self._post({"command": "launch", "disk": disk, "args": list(args),
-                           "overlay": overlay, "timeout_sec": timeout_sec})
+        payload: dict[str, Any] = {"command": "launch", "disk": disk, "args": list(args),
+                                   "overlay": overlay, "timeout_sec": timeout_sec}
+        if ssh is not None:
+            payload["ssh"] = ssh.as_json()
+        return self._post(payload)
 
     def state(self) -> dict[str, Any]:
         return self._post({"command": "state"}).get("state", {})
@@ -228,15 +277,18 @@ class EasyVM:
     def screenshot(self, path: str | None = None, save: str | None = None) -> Frame:
         """Capture the screen.
 
-        `path` NAMES A FILE ON THE DAEMON (it writes the PNG there for a post-mortem - the same
-        directory the recording lands in, so a failure has both). `save` WRITES IT HERE. They are
-        two different things and conflating them was a bug the self-test caught: a caller asking
-        for `path="/work/shot.png"` got a frame in memory and no file on its own side, because the
-        daemon's /work and the client's /work are only the same when the directory is mounted.
+        `path` NAMES A FILE ON THE DAEMON and the bytes are then read back from THAT file, so the
+        image in hand is exactly the one this call captured - not a second capture a few
+        milliseconds later on a guest that is animating. `save` WRITES IT HERE. They are two
+        different things and conflating them was a bug the self-test caught: a caller asking for
+        `path="/work/shot.png"` got a frame in memory and no file on its own side.
         """
         doc = self._post({"command": "screenshot", **({"path": path} if path else {})})
         scr = doc.get("screen") or {}
-        png = self._get("/screen.png")
+        if path:
+            png = self._get("/api/frame?path=" + urllib.parse.quote(str(path)))
+        else:
+            png = self._get("/screen.png")
         frame = Frame(png=png, width=int(scr.get("width") or 0), height=int(scr.get("height") or 0))
         if save:
             frame.save(save)
@@ -262,8 +314,17 @@ class EasyVM:
 
     # ------------------------------------------------------------------ inside the guest
 
-    def ssh(self, command: str, timeout: float = 120.0) -> CommandResult:
-        doc = self._post({"command": "ssh", "text": command}, timeout=timeout + 30)
+    def ssh(self, command: str, ssh: SSH | None = None, timeout: float = 120.0) -> CommandResult:
+        """Run a command in the guest, WITH THE CREDENTIALS ON THIS CALL.
+
+        THERE IS NO DEFAULT ACCOUNT ON THE DAEMON. `ssh="admin1"`-style state was removed on
+        purpose: a password the daemon remembers is a password it can authenticate a request nobody
+        sent with. Pass `SSH(user=..., password=...)` every time - the default is the account every
+        disk in this tree was built with (`vmuser` / `admin1`), so the common case needs nothing.
+        """
+        creds = ssh or self.ssh_default or SSH()
+        doc = self._post({"command": "ssh", "text": command, "ssh": creds.as_json(),
+                          "timeout_sec": int(timeout)}, timeout=timeout + 30)
         return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
 
     def qga(self, command: str, timeout: float = 120.0) -> CommandResult:

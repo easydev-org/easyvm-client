@@ -47,6 +47,13 @@ class FakeDaemon:
                 self.wfile.write(body)
 
             def do_GET(self):
+                if self.path.startswith("/screen.png") or self.path.startswith("/api/frame"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG_2x2)))
+                    self.end_headers()
+                    self.wfile.write(PNG_2x2)
+                    return
                 if self.path == "/screen.png":
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
@@ -110,6 +117,8 @@ class FakeDaemon:
             return {"ok": True, "recording": self.recording}
 
         if cmd == "ssh":
+            if not (req.get("ssh") or {}).get("user") or not (req.get("ssh") or {}).get("password"):
+                return {"ok": False, "error": "`ssh` needs ssh.user and ssh.password on every call"}
             text = req.get("text") or ""
             if text.startswith("uname"):
                 return {"ok": True, "status": 0, "output": "Linux fake 6.0.0-fake x86_64 GNU/Linux\n"}
