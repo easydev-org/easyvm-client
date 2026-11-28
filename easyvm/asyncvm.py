@@ -298,9 +298,12 @@ class AsyncEasyVM:
             found = set(text.lower().split())
             missing = [w for w in wanted if w not in found]
             if not missing:
+                step.note("found %r" % (" ".join(wanted)[:80],))
                 return frame
-            # THE LAST SCREEN'S TAIL IS THE MESSAGE: a page that never drew says what it did draw.
-            step.note("waiting for %r; screen said %r" % (missing, text.strip()[:200].replace("\n", " | ")))
+            # EVERY POLL IS PRINTED, because "which page is it on" is the one question a person
+            # watching a 40-minute install has - and the OCR text is the answer, not a percentage.
+            step.note("waiting for %r; screen said %r"
+                      % (missing, text.strip()[:160].replace("\n", " | ")))
             await step.sleep(poll)
 
     async def wait_screen_like(self, step: _Budget, reference: str,
@@ -317,8 +320,11 @@ class AsyncEasyVM:
             frame = await self.screenshot()
             score = await asyncio.to_thread(frame.similar_to, reference, rect, threshold)
             if score >= threshold:
+                step.note("match %.3f >= %.3f" % (score, threshold))
                 return frame
-            step.note("waiting for %s; score %.3f < %.3f" % (reference, score, threshold))
+            # THE SCORE IS PRINTED ON EVERY POLL. A comparison that sits at 0.61 for ten minutes and
+            # one that climbs from 0.61 to 0.93 are different problems, and only the numbers say so.
+            step.note("similarity %.3f < %.3f (%s)" % (score, threshold, reference))
             await step.sleep(poll)
 
     async def wait_ssh(self, step: _Budget, poll: float = 5.0) -> None:

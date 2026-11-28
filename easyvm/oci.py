@@ -36,6 +36,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .progress import Every, human_bytes, progress, say, step
+
 __all__ = ["Registry", "OCIMediaType"]
 
 # THE MEDIA TYPES THIS REPOSITORY WRITES. `ARTIFACT` is a plain blob with no config, which is what a
@@ -136,7 +138,7 @@ class Registry:
         for i, layer in enumerate(layers, 1):
             title = (layer.get("annotations") or {}).get(
                 "org.opencontainers.image.title") or ("layer-%d" % i)
-            print("=== %s: %d/%d %s" % (tag, i, len(layers), title))
+            step("%s: %d/%d" % (tag, i), title)
             out.append(self._pull_blob(layer, dest_dir / title, attempts=attempts))
         return out
 
@@ -166,7 +168,7 @@ class Registry:
         size = int(layer["size"])
 
         if dest.exists() and dest.stat().st_size == size:
-            print("  %s already complete (%d bytes)" % (dest, size))
+            say("%s already complete (%s)" % (dest.name, human_bytes(size)))
             return dest
 
         url = "https://%s/v2/%s/blobs/%s" % (self.host, self.repository, digest)
@@ -180,35 +182,48 @@ class Registry:
             if have > size:
                 # A part larger than the blob wrote past the end (a redirect to an error page, say)
                 # and cannot be resumed from.
-                print("  discarding an oversized part (%d > %d)" % (have, size))
+                say("discarding an oversized part (%s > %s)" % (human_bytes(have), human_bytes(size)))
                 part.unlink()
                 have = 0
 
-            print("=== attempt %d/%d: %d of %d bytes" % (attempt, attempts, have, size))
+            step("download %s" % dest.name, "attempt %d/%d, %s of %s"
+                 % (attempt, attempts, human_bytes(have), human_bytes(size)))
             req = urllib.request.Request(url, headers=headers)
             # `Range` IS WHAT MAKES THIS A RESUME. A registry that ignores it answers 200 with the
             # whole blob, which is also correct - the file is rewritten from zero.
             req.add_header("Range", "bytes=%d-" % have if have else "bytes=0-")
+            started = time.monotonic()
+            throttled = Every(percent=1.0, seconds=10.0)
+            # THE PROGRESS IS REPORTED FROM INSIDE THE READ LOOP, not once per attempt. A 6 GiB
+            # transfer that printed only "attempt 1/8" is a log that says nothing for six minutes,
+            # and a person watching cannot tell it from a hang.
+            good = False
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r, \
                         open(part, "ab" if r.status == 206 else "wb") as f:
+                    got = have
                     while True:
                         chunk = r.read(1 << 20)
                         if not chunk:
                             break
                         f.write(chunk)
+                        got += len(chunk)
+                        progress(dest.name, got, size, started=started, it=throttled)
+                good = True
             except (urllib.error.URLError, OSError) as e:
                 # THE PARTIAL FILE KEEPS WHAT ARRIVED, which is the whole point of resuming.
-                print("  the transfer was cut (%s); the partial file keeps what arrived" % e)
+                say("the transfer was cut (%s); the partial file keeps %s"
+                    % (e, human_bytes(part.stat().st_size if part.exists() else 0)))
                 time.sleep(min(2 * attempt, 10))
                 continue
 
             got = part.stat().st_size if part.exists() else 0
             if got == size:
                 part.replace(dest)
-                print("  %s complete (%d bytes)" % (dest, size))
+                say("%s complete (%s)" % (dest.name, human_bytes(size)))
                 return dest
-            print("  got %d of %d bytes" % (got, size))
+            if good:
+                say("got %s of %s; resuming" % (human_bytes(got), human_bytes(size)))
 
         raise RuntimeError("%s:%s: %s attempts and the blob is %d of %d bytes"
                            % (self.repository, digest, attempts,
@@ -227,8 +242,13 @@ class Registry:
 
         THE DIGEST IS COMPUTED WHILE READING, so a 6 GiB ISO is hashed once and not twice.
         """
+        # THE SIZE IS KNOWN FROM THE FILE, so the hash can say how far it is - a 6 GiB ISO takes
+        # seconds to hash and a log that says nothing for those seconds is a log that looks hung.
+        total = path.stat().st_size
         h = hashlib.sha256()
         size = 0
+        started = time.monotonic()
+        throttled = Every(percent=5.0, seconds=15.0)
         with path.open("rb") as f:
             while True:
                 chunk = f.read(1 << 20)
@@ -236,8 +256,9 @@ class Registry:
                     break
                 h.update(chunk)
                 size += len(chunk)
+                progress("hashing " + path.name, size, total, started=started, it=throttled)
         digest = "sha256:" + h.hexdigest()
-        print("  %s is %d bytes, %s" % (path.name, size, digest))
+        say("%s is %s, %s" % (path.name, human_bytes(size), digest))
 
         # ASK WHERE TO PUT IT. A registry that already has the blob answers 201 here, and the
         # Location is then not needed - so a re-push of identical bytes costs no transfer.
@@ -261,8 +282,13 @@ class Registry:
                                          headers={**auth,
                                                   "Content-Type": "application/octet-stream"})
             try:
+                # A `PUT` OF THE WHOLE BODY HAS NO PROGRESS CALLBACK in `urllib`, so the line before
+                # it carries the size and the line after it says it landed. A 6 GiB upload is
+                # minutes of silence either way, and `Time` on the next line is what shows it moved.
+                step("upload %s" % path.name, human_bytes(size))
                 with urllib.request.urlopen(req, timeout=self.timeout):
                     pass
+                say("%s uploaded" % path.name)
             except urllib.error.HTTPError as e:
                 raise RuntimeError("uploading %s: HTTP %d %s"
                                    % (path.name, e.code,
@@ -328,7 +354,7 @@ class Registry:
         except urllib.error.HTTPError as e:
             raise RuntimeError("tagging %s: HTTP %d %s"
                                % (tag, e.code, e.read()[:300].decode(errors="replace"))) from e
-        print("  %s: %d file(s) -> %s" % (tag, len(layers), digest))
+        step("%s published" % tag, "%d file(s), %s" % (len(layers), digest))
         return digest
 
 
@@ -351,5 +377,5 @@ def _verified(path: pathlib.Path, sha256: str | None) -> pathlib.Path:
     if got != sha256.lower():
         path.unlink(missing_ok=True)
         raise RuntimeError("%s: sha256 is %s, the pin is %s" % (path.name, got, sha256))
-    print("  %s sha256 matches" % path.name)
+    say("%s sha256 matches" % path.name)
     return path

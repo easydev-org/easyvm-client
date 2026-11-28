@@ -24,6 +24,7 @@ import time
 import traceback
 
 from . import EasyVM, EasyVMError
+from .progress import error, say, step, warn
 
 
 def wait_for_daemon(vm: EasyVM, timeout: float = 120.0) -> None:
@@ -77,7 +78,7 @@ def main(argv=None) -> int:
     # and qemu-img must use; `--daemon-work` is what the request payloads must name.
     daemon_work = a.daemon_work or a.work
     if daemon_work != a.work:
-        print("work=%s (the daemon calls it %s)" % (a.work, daemon_work))
+        say("work=%s (the daemon calls it %s)" % (a.work, daemon_work), indent=0)
     vm = EasyVM(a.daemon, work=a.work, daemon_work=daemon_work)
     wait_for_daemon(vm)
 
@@ -100,10 +101,11 @@ def main(argv=None) -> int:
         try:
             vm.stop()
         except Exception as e:  # noqa: BLE001 - a stop failure must not mask the real error
-            print("warning: could not stop the machine: %s" % e, file=sys.stderr)
+            warn("could not stop the machine: %s" % e)
 
-    print("walkthrough %s: %s in %.0fs" % (script.name, "PASSED" if code == 0 else "FAILED",
-                                           time.monotonic() - started))
+    (step if code == 0 else error)("walkthrough %s: %s in %.0fs"
+                                   % (script.name, "PASSED" if code == 0 else "FAILED",
+                                      time.monotonic() - started))
     return code
 
 

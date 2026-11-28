@@ -43,6 +43,7 @@ import time
 import traceback
 
 from .asyncvm import AsyncEasyVM, StepTimeout, budget
+from .progress import error, say, step, warn
 
 __all__ = ["main", "budget", "StepTimeout"]
 
@@ -92,7 +93,7 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
         await run(vm, work)
     except StepTimeout as e:
         # THE MESSAGE IS THE WHOLE POINT: which step, how long, and what it last saw.
-        print("::error::%s" % e, file=sys.stderr)
+        error(str(e))
         code = 1
     except SystemExit as e:
         # `SystemExit` CARRIES EITHER A CODE OR A MESSAGE, and `int()` on a message raises. A script
@@ -100,12 +101,12 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
         # and how a walkthrough refuses a missing disk - must become a non-zero code with the
         # message printed, not a `ValueError` inside the handler.
         if isinstance(e.code, str):
-            print("::error::%s" % e.code, file=sys.stderr)
+            error(str(e.code))
             code = 1
         else:
             code = int(e.code or 0)
     except asyncio.CancelledError:
-        print("::error::the run was cancelled", file=sys.stderr)
+        error("the run was cancelled")
         code = 1
     except Exception:  # noqa: BLE001 - a walkthrough's own error is the verdict
         traceback.print_exc()
@@ -118,17 +119,18 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
         if recording:
             try:
                 rec = await vm.stop_recording()
-                print("recording: %s (%d frames, %.0fs)" % (rec.path, rec.frames, rec.seconds))
+                say("recording: %s (%d frames, %.0fs)" % (rec.path, rec.frames, rec.seconds))
             except Exception as e:  # noqa: BLE001
-                print("warning: could not stop the recording: %s" % e, file=sys.stderr)
+                warn("could not stop the recording: %s" % e)
         try:
             await vm.stop()
         except Exception as e:  # noqa: BLE001 - a stop failure must not mask the real error
-            print("warning: could not stop the machine: %s" % e, file=sys.stderr)
+            warn("could not stop the machine: %s" % e)
         await vm.close()
 
-    print("walkthrough %s: %s in %.0fs" % (script.name, "PASSED" if code == 0 else "FAILED",
-                                           time.monotonic() - started))
+    (step if code == 0 else error)("walkthrough %s: %s in %.0fs"
+                                   % (script.name, "PASSED" if code == 0 else "FAILED",
+                                      time.monotonic() - started))
     return code
 
 
@@ -156,7 +158,7 @@ def main(argv=None) -> int:
 
     daemon_work = a.daemon_work or a.work
     if daemon_work != a.work:
-        print("work=%s (the daemon calls it %s)" % (a.work, daemon_work))
+        say("work=%s (the daemon calls it %s)" % (a.work, daemon_work), indent=0)
     return asyncio.run(_run(script, pathlib.Path(a.work), a.daemon, a.work, daemon_work))
 
 

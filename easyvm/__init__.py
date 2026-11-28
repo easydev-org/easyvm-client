@@ -109,6 +109,50 @@ class Frame:
         """True when EVERY word appears. Upper-case by case-folding, as the engine did."""
         return {w.lower() for w in wanted} <= self.words(rect)
 
+    def text_in(self, rect: Sequence[int] | None = None) -> str:
+        """The OCR text of a region, as one lower-cased string with runs collapsed.
+
+        THE WALK'S `mode: text` WITH A `words:` LIST IS THIS, in one line a reader can follow:
+        every listed word must appear, and a call site writes
+        `"alpine" in frame.text_in((0, 0, 720, 400))`. The engine used to own a thousand lines of
+        rectangle arithmetic for the same question.
+        """
+        return " ".join(self.read_text(rect).lower().split())
+
+    def says(self, words: Sequence[str], rect: Sequence[int] | None = None) -> bool:
+        """True when EVERY word appears in the region - the walk's conjunction, not any."""
+        text = self.text_in(rect)
+        return all(w.lower() in text for w in words)
+
+    def mean_brightness(self, rect: Sequence[int] | None = None) -> float:
+        """The frame's MEAN luminance, 0..255; 0.0 is a black screen.
+
+        THE WALK ASKED THIS AS `mode: mean_between range [1, 255]`, and it is the first of the two
+        questions a headless desktop has to answer: a machine with no GPU records a uniformly BLACK
+        frame. MEASURED on arch-gnome: the real desktop has a mean of 59, a dead frame 0.0.
+        """
+        import numpy as np
+        img = self.image.convert("L")
+        if rect is not None:
+            img = img.crop(tuple(rect))
+        return float(np.asarray(img, dtype=np.float64).mean())
+
+    def brightness_spread(self, rect: Sequence[int] | None = None) -> float:
+        """The MEAN DEVIATION of luminance, 0..; ~0 is one flat colour.
+
+        THE SECOND QUESTION, AND IT IS NOT THE FIRST ONE. A shell that started but never painted a
+        desktop records a uniformly COLOURED frame: its mean is not zero, so `mean_brightness`
+        passes, and only the spread says nothing is on it. MEASURED on a real desktop: 21., against
+        0.03 for a flat frame.
+        """
+        import numpy as np
+        img = self.image.convert("L")
+        if rect is not None:
+            img = img.crop(tuple(rect))
+        a = np.asarray(img, dtype=np.float64)
+        m = a.mean()
+        return float(np.abs(a - m).mean())
+
     def similar_to(self, reference: str, rect: Sequence[int] | None = None,
                    threshold: float = 0.95, max_diff: float | None = None) -> float:
         """How much this frame looks like a reference PNG: 1.0 is identical, 0 is maximally different.
