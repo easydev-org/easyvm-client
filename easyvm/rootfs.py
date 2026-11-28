@@ -109,9 +109,28 @@ def run(argv: list[str], *, step: str, cwd: str | pathlib.Path | None = None,
     r = subprocess.run([str(a) for a in argv], cwd=str(cwd) if cwd else None,
                        env=full_env, capture_output=capture, text=True)
     if check and r.returncode != 0:
-        detail = (r.stderr or r.stdout or "").strip().splitlines()
-        raise BuildError(step, "exit %d%s" % (r.returncode,
-                                             (": " + detail[-1]) if detail else ""))
+        # THE LAST LINE IS NOT ENOUGH, AND THE FIRST REAL FAILURE PROVED IT. MEASURED on
+        # alpine-minimal (run 46177760643): apk failed with
+
+        #     ::error::/sbin/apk install: exit 5:     required by: world[openssh]
+
+        # - a fragment of a dependency error with the package name and the reason MISSING, because
+        # only the last line was kept. The whole output is what says WHICH package could not be
+        # fetched. So a failure prints everything it captured, and the exception carries the first
+        # line that looks like a cause (one with a colon, or just the first non-empty one).
+        full = (r.stdout or "") + (r.stderr or "")
+        if full.strip():
+            log("--- %s output (exit %d) ---" % (step, r.returncode))
+            for line in full.strip().splitlines()[-40:]:
+                log("  " + line)
+        detail = [ln for ln in full.strip().splitlines() if ln.strip()]
+        cause = detail[0] if detail else ""
+        for ln in detail:
+            low = ln.lower()
+            if "error" in low or "unable" in low or "not found" in low or "no such" in low:
+                cause = ln.strip()
+                break
+        raise BuildError(step, "exit %d%s" % (r.returncode, (": " + cause) if cause else ""))
     return r
 
 
@@ -216,21 +235,27 @@ def _pull_layers(registry: str, repository: str, tag: str, dest: pathlib.Path) -
 def unpack_image(image_tar: pathlib.Path, root: pathlib.Path) -> None:
     """Unpack the image tar into `root`, REPLACING whatever was there.
 
-    A HALF-UNPACKED TREE IS WORSE THAN NONE: a previous build's `/usr` with this build's `/etc` is a
-    guest that boots and does the wrong thing. So the directory is removed rather than merged, which
-    is what the shell did with `rm -rf` before `tar -xf`.
-    """
-    import tarfile
+    IT IS `tar`, NOT `tarfile`, AND THAT IS A MEASUREMENT RATHER THAN A PREFERENCE.
 
+    `tarfile.extractall` produced a tree that LOOKED right - `/sbin/apk --version` answered, `/bin/sh`
+    ran `echo hello` - and then `apk add` failed with
+
+        604 errors updating directory permissions
+        ERROR: busybox-1.37.0-r14.trigger: failed to execute: No such file or directory
+        ERROR: od-33-r2.trigger: failed to execute: No such file or directory
+
+    on a tree where those files existed and were executable. The difference is in what the two
+    unpackers do with DIRECTORY MODES AND HARD LINKS mid-stream: GNU tar applies a directory's
+    permissions AFTER its contents (so a read-only directory can be written into), and Python's does
+    not. The same tarball unpacked with `tar -xzf` installed 54 packages without one error.
+
+    SO THE INSTALLED PROGRAM IS USED, BY NAME. That is the same rule as the rest of this module: a
+    program that has a behaviour Python's library does not reproduce is called, not reimplemented.
+    """
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True)
-    with tarfile.open(image_tar) as tf:
-        # THE TAR IS A FILESYSTEM, so it carries owners and modes; `extractall` is right here and the
-        # usual warning does not apply because this tree is built from a known image and never
-        # exposed to a caller's archive.
-        tf.extractall(root, filter="fully_trusted") if hasattr(tarfile, "fully_trusted_filter") \
-            else tf.extractall(root)
+    run(["tar", "-xf", str(image_tar), "-C", str(root)], step="unpack %s" % image_tar.name)
     log("unpacked %s -> %s" % (image_tar.name, root.name))
 
 
@@ -249,13 +274,31 @@ def device_nodes(root: pathlib.Path) -> None:
     for name in ("dev", "proc", "sys", "tmp"):
         (root / name).mkdir(parents=True, exist_ok=True)
     os.chmod(root / "tmp", 0o1777)
-    # (path, type, major, minor) - `c` is a character device.
-    for name, minor in (("null", 3), ("zero", 5), ("random", 8), ("urandom", 9),
-                        ("tty", 0), ("console", 1), ("ptmx", 2)):
+    # THE MAJOR NUMBERS ARE NOT ALL 5, AND GETTING THAT WRONG IS SILENT.
+    #
+    # MEASURED on the first alpine build: `/dev/null` was made as `makedev(5, 3)` instead of
+    # `makedev(1, 3)`, and it LOOKED like a device node - `ls -l` showed `crw-r--r-- 5, 3` - while
+    # `echo > /dev/null` inside the chroot answered
+    #
+    #     can't create /dev/null: Operation not permitted
+    #
+    # because there is no driver behind major 5, minor 3. `mkinitfs` calls `lddtree`, lddtree writes
+    # to /dev/null, and the build then reported `This tool needs either scanelf or binutils` about a
+    # tree that had scanelf. Two layers of misdirection from one wrong number.
+    #
+    # THE PAIRS ARE THE KERNEL'S OWN: major 1 is the memory devices (null, zero, random), major 5 is
+    # the tty devices.
+    for name, major, minor in (("null", 1, 3), ("zero", 1, 5), ("random", 1, 8),
+                               ("urandom", 1, 9), ("tty", 5, 0), ("console", 5, 1),
+                               ("ptmx", 5, 2), ("full", 1, 7)):
         path = root / "dev" / name
         path.unlink(missing_ok=True)
         try:
-            os.mknod(path, stat.S_IFCHR | 0o666, os.makedev(5, minor))
+            os.mknod(path, stat.S_IFCHR | 0o666, os.makedev(major, minor))
+            # `mknod` APPLIES THE UMASK, so `0o666` in the mode is not what lands. A `/dev/null`
+            # that only root may write is the same failure as the wrong major number: every tool
+            # that redirects to it fails, and the message is about something else.
+            os.chmod(path, 0o666)
         except PermissionError as e:
             # SAID PLAINLY, NOT SWALLOWED. The shell version had a `|| true` here and it is exactly
             # what let the missing `/dev` directory go unnoticed.
