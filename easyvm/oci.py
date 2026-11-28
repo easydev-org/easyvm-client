@@ -70,9 +70,25 @@ class Registry:
             if "push" in scope_action:
                 raise RuntimeError("a push needs a token; set GITHUB_TOKEN or pass token=")
             return {}
+        # BASIC, NOT BEARER - AND GETTING THIS WRONG IS THREE 403s IN A ROW.
+        #
+        # MEASURED (run 46173063087, the first microvm prepare): the build produced all three files
+        # and the three concurrent pushes each answered
+        #
+        #	RuntimeError: HTTP Error 403: Forbidden; HTTP Error 403: Forbidden; HTTP Error 403: Forbidden
+        #
+        # The token endpoint wants the CREDENTIAL, and `.github/pull-artifact.sh` - which has been
+        # pulling from this registry for months - sends it as `curl -u "x:$GITHUB_TOKEN"`. A Bearer
+        # header containing a GitHub PAT is not that credential, so the endpoint refuses and every
+        # later call inherits the refusal.
+        #
+        # THE USERNAME IS THE LITERAL `x`: GitHub's token endpoint ignores it and some registries
+        # require it to be present. `GITHUB_TOKEN` goes in the password position.
+        import base64
+        basic = base64.b64encode(("x:" + self._token).encode()).decode()
         url = ("https://%s/token?scope=repository:%s:%s&service=%s"
                % (self.host, self.repository, scope_action, self.host))
-        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self._token})
+        req = urllib.request.Request(url, headers={"Authorization": "Basic " + basic})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             scope_token = json.loads(r.read()).get("token", "")
         if not scope_token:
