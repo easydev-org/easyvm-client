@@ -19,25 +19,42 @@ FROM python:3.13-slim
 # `tesseract-ocr` is a system package; `pytesseract` is only the wrapper and cannot work without
 # it. `qemu-utils` carries qemu-img. Installed here so that a run installs nothing.
 #
-# `curl` IS HERE BECAUSE THIS IMAGE IS ALSO A CI JOB CONTAINER. A `container:` job runs every step of
-# the workflow inside ONE image, so the tools the pipeline's own scripts use have to be in it -
-# `.github/pull-artifact.sh` is three curl calls and a sed, and without curl the pull step fails with
-# `curl: not found` while the registry was perfectly reachable. MEASURED first on the two-container
-# probe, which failed for exactly this reason before curl was added.
+# `git` IS HERE FOR THE SAME REASON AS CURL, and it is now only belt: `actions/checkout` WAS
+# MEASURED to run in this image (run 46155895842, job step 3), because GitHub runs the action's
+# entrypoint itself rather than from the container. It stays because a runner in the field may not.
 #
-# `git` IS HERE FOR THE SAME REASON, AND IT REPLACES `actions/checkout`. A `uses:` step in a
-# `container:` job runs the action's node entrypoint inside the container, and this image has no
-# node - so checkout cannot run here at all. The repository's own files (a walkthrough `.py`,
-# `scripts/seed-ssh.sh`, `.github/pull-artifact.sh`) are fetched with one `git clone`, which needs no
-# runtime but git itself.
+# = THE SEED TOOLCHAIN, AND THIS IS A MEASURED FAILURE, NOT A GUESS =====================
+#
+# `scripts/seed-ssh.sh` puts an ssh server into a pulled disk BEFORE it boots, and it does that by
+# slicing the root partition out with `debugfs rdump`, chrooting into the tree and installing
+# openssh. MEASURED on the first python stage leg (run 46165621684, step 6):
+#
+#	[seed-ssh] extracting the root filesystem with debugfs rdump (read-only)
+#	    scripts/seed-ssh.sh: 248: debugfs: not found
+#	    scripts/seed-ssh.sh: 270: e2fsck: not found
+#
+# THAT IS THE ONLY REASON THAT LEG FAILED - the two containers, the shared directory, the pull and
+# the checkout had all passed. So the image carries what the script calls:
+#
+#	e2fsprogs   debugfs, e2fsck, mke2fs, dumpe2fs - the whole ext4 dance
+#	qemu-utils  qemu-img AND qemu-io (qemu-io reads blocks without mounting)
+#	util-linux  mount, umount, nsenter - the chroot's mounting half
+#	gzip/xz/zstd  the archives a guest's packages arrive in
+#
+# `qemu-utils` is already above; the rest is the seed's own dependency list, and shipping it is
+# cheaper than shipping a reason for the next leg to fail.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       tesseract-ocr \
       tesseract-ocr-eng \
       qemu-utils \
+      e2fsprogs \
+      util-linux \
       curl \
       git \
       ca-certificates \
+      xz-utils \
+      zstd \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/easyvm-client
