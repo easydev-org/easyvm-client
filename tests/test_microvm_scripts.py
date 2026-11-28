@@ -192,7 +192,11 @@ def test_a_desktop_script_asserts_on_the_screen():
 def test_every_generated_script_is_a_leg():
     """No file promises a boot it does not launch."""
     for f in sorted(pathlib.Path("/root/sd-microvm").glob("*/steps/*.py")):
-        if f.name == "prepare.py":
+        # `reading-example.py` IS NOT A LEG, BY ITS OWN DESIGN: it demonstrates a `read:`/`check:`
+        # against a frame from a previous step, with no boot, no disk and no guest. Its header says
+        # so, and a script that booted a machine to demonstrate two lines of API would be a machine
+        # started for nothing.
+        if f.name in ("prepare.py", "reading-example.py"):
             continue
         m = load(f)
         assert m.ARGS, "%s has no ARGS" % f
