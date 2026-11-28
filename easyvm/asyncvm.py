@@ -52,6 +52,12 @@ from typing import Any, AsyncIterator, Sequence
 
 from . import CommandResult, EasyVMError, Frame, Recording, SSH
 
+
+def aiohttp_client_timeout(seconds: float):
+    """A per-request timeout object, imported lazily so `aiohttp` stays optional at import."""
+    import aiohttp
+    return aiohttp.ClientTimeout(total=seconds)
+
 __all__ = ["AsyncEasyVM", "StepTimeout", "budget"]
 
 
@@ -165,14 +171,28 @@ class AsyncEasyVM:
             await self._session.close()
             self._session = None
 
-    async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(self, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        """One command, with an OPTIONAL LONGER WAIT than the session's default.
+
+        THE DEFAULT IS PER REQUEST, NOT PER COMMAND, AND `launch` NEEDS MORE. MEASURED (run
+        46179853698, the first install leg that got as far as booting): the three files downloaded
+        and the daemon answered every request in milliseconds, then
+
+            easyvm.EasyVMError: the daemon did not answer 'launch' in 30s
+
+        - because `launch` creates an overlay, brings up a tap and starts qemu before it returns, and
+        30 seconds is the session's per-REQUEST budget. A boot is not a request that hangs; it is a
+        request that is doing minutes of work.
+        """
         session = await self._session_or_open()
+        limit = timeout if timeout is not None else self.timeout
         try:
-            async with session.post(self.base + "/api/command", json=payload) as r:
+            async with session.post(self.base + "/api/command", json=payload,
+                                    timeout=aiohttp_client_timeout(limit)) as r:
                 body = await r.read()
         except asyncio.TimeoutError:
             raise EasyVMError("the daemon did not answer %r in %.0fs"
-                              % (payload.get("command"), self.timeout)) from None
+                              % (payload.get("command"), limit)) from None
         except OSError as e:
             raise EasyVMError("the daemon at %s is not answering: %s" % (self.base, e)) from e
         try:
@@ -200,7 +220,11 @@ class AsyncEasyVM:
         }
         if ssh is not None:
             payload["ssh"] = ssh.as_json()
-        return await self._post(payload)
+        # THE REQUEST'S OWN WAIT IS `timeout_sec` PLUS ROOM FOR THE OVERLAY AND THE TAP. The daemon
+        # returns as soon as qemu published its QMP socket, which is seconds - but the overlay copy
+        # and the network setup come first, and a 30 s cap turned a working boot into "did not
+        # answer".
+        return await self._post(payload, timeout=max(timeout_sec, 120))
 
     async def state(self) -> dict[str, Any]:
         return (await self._post({"command": "state"})).get("state", {})
