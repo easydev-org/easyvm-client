@@ -278,6 +278,49 @@ class AsyncEasyVM:
 
     # ------------------------------------------------------------------ the two waits
 
+    async def wait_screen_text(self, step: _Budget, words: Sequence[str],
+                               rect: Sequence[int] | None = None,
+                               poll: float = 5.0) -> Frame:
+        """Wait until EVERY word (lower-cased) appears on screen, inside the step's budget.
+
+        THE OCR IS THIS SIDE'S, NOT THE DAEMON'S. `Frame.read_text` is pytesseract on a PNG the
+        daemon captured, and the daemon carries no OCR at all - the walkthrough language's `read:`
+        was a thousand lines of rectangle arithmetic inside the engine, and moving it here is what
+        lets a caller write `if "installed" in text` instead of a `words:` list with its own mode.
+
+        THE BUDGET COVERS THE OCR AND THE CAPTURE. A capture that stalls is cancelled at the
+        deadline like any other await, which is the difference between this and a counted loop.
+        """
+        wanted = [w.lower() for w in words]
+        while True:
+            frame = await self.screenshot()
+            text = await asyncio.to_thread(frame.read_text, rect)
+            found = set(text.lower().split())
+            missing = [w for w in wanted if w not in found]
+            if not missing:
+                return frame
+            # THE LAST SCREEN'S TAIL IS THE MESSAGE: a page that never drew says what it did draw.
+            step.note("waiting for %r; screen said %r" % (missing, text.strip()[:200].replace("\n", " | ")))
+            await step.sleep(poll)
+
+    async def wait_screen_like(self, step: _Budget, reference: str,
+                               rect: Sequence[int] | None = None, threshold: float = 0.95,
+                               poll: float = 5.0) -> Frame:
+        """Wait until the screen MATCHES a reference PNG on the given metric, inside the budget.
+
+        THE METRIC IS MEAN ABSOLUTE DIFFERENCE, stated plainly because "similarity" has a dozen
+        definitions. A word list cannot answer "is this page FINISHED drawing" - the words appear
+        before the pixels settle - which is the measurement that made `langpage.png` a reference
+        rather than an OCR list.
+        """
+        while True:
+            frame = await self.screenshot()
+            score = await asyncio.to_thread(frame.similar_to, reference, rect, threshold)
+            if score >= threshold:
+                return frame
+            step.note("waiting for %s; score %.3f < %.3f" % (reference, score, threshold))
+            await step.sleep(poll)
+
     async def wait_ssh(self, step: _Budget, poll: float = 5.0) -> None:
         """Wait for sshd to answer, inside the step's budget - cancellable at every await.
 
