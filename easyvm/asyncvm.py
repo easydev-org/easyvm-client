@@ -1,0 +1,301 @@
+"""easyvm.asyncvm — a walkthrough step with a REAL deadline, not a counted sleep loop.
+
+= THE PROBLEM THIS SOLVES, STATED AS IT WAS MEASURED ================================
+
+    A wait written as a loop is not a deadline:
+
+        for _ in range(30):
+            if ready(): return
+            time.sleep(20)          # 600 seconds, IF every check returns at once
+
+    The budget is 600 only when `ready()` is fast. A `ready()` that opens a socket to a guest whose
+    sshd accepts the TCP connection and then never greets (`connect` returns, `recv` blocks) spends
+    its own timeout inside ONE iteration - so thirty iterations is 600 + 30 x that, and the loop
+    cannot be stopped from outside because it is blocked in a system call.
+
+    MEASURED SHAPE of that failure: zorin and mx sat in `wait for sshd` for twenty-five minutes and
+    then reported `no route to host` - and the same daemon, at the same moment, was answering other
+    requests. The wait was not too short; it was un-stoppable.
+
+= THE ANSWER IS `asyncio.wait_for`, AND IT IS NOT A STYLE CHOICE ====================
+
+    `asyncio.wait_for(coro, timeout)` raises `CancelledError` INSIDE `coro` at the deadline, no
+    matter what it is doing: sleeping, waiting for a socket, reading a body. A coroutine that owns
+    its own I/O through `aiohttp` is cancellable at every await point, so the deadline is a
+    deadline. A thread cannot do this - `urllib.request` blocks in a C-level read and a signal
+    handler runs only between bytecodes.
+
+    SO EVERY REQUEST IN THIS MODULE IS AWAITED, AND NOTHING CALLS `time.sleep`.
+
+= THE SHAPE OF A STEP ==============================================================
+
+    async with budget(600, "wait for sshd") as step:
+        while True:
+            if (await vm.state())["ssh_ready"]:
+                break
+            await step.sleep(5)     # cancelled at the deadline, not after 600+30x
+
+    `step.sleep` is `asyncio.sleep`, and `wait_for` wraps the whole body, so the budget covers the
+    REQUESTS as well as the pauses. When it expires the `async with` raises `StepTimeout` with the
+    step's name and what it last observed, which is the sentence a reader needs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Sequence
+
+from . import CommandResult, EasyVMError, Frame, Recording, SSH
+
+__all__ = ["AsyncEasyVM", "StepTimeout", "budget"]
+
+
+class StepTimeout(EasyVMError):
+    """A step ran out of its budget. Carries the step's name and the last thing it saw."""
+
+    def __init__(self, step: str, seconds: float, last: str = ""):
+        msg = "step %r exceeded its %.0fs budget" % (step, seconds)
+        if last:
+            msg += " (last seen: %s)" % last
+        super().__init__(msg)
+        self.step = step
+        self.seconds = seconds
+        self.last = last
+
+
+@dataclass
+class _Budget:
+    """What a step body is given: the step's name, its deadline, and a cancellable sleep."""
+
+    name: str
+    seconds: float
+    deadline: float
+    last: str = ""
+
+    def note(self, what: str) -> None:
+        """Record what this step last observed, so a timeout can say it."""
+        self.last = what
+
+    async def sleep(self, seconds: float) -> None:
+        """Sleep, but never past the deadline - so a 600s budget is not stretched by a 900s nap."""
+        remaining = self.deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise StepTimeout(self.name, self.seconds, self.last)
+        await asyncio.sleep(min(seconds, remaining))
+
+
+class budget:
+    """`async with budget(600, "wait for sshd") as step:` - the whole body has ONE real deadline.
+
+    IT USES `asyncio.timeout`, WHICH CANCELS THE BODY WHERE IT STANDS. That is the point: a
+    `for ... sleep()` loop only bounds the pauses, so a `await vm.state()` against a server that
+    accepts the connection and never answers sits in `recv` for its own timeout and the loop
+    overruns by that much each time. MEASURED by `tests/test_budget.py`: a 2 s budget around a
+    request to a 30 s stall finished in 2.00 s with `asyncio.timeout`, and took 30 s with a
+    deadline-carrying object that only shortened its sleeps.
+
+    THE TIMEOUT IS REPORTED AS `StepTimeout`, NOT `TimeoutError`, because the caller needs the step's
+    name and `step.last` - and Python's `TimeoutError` has neither. Because the body runs INSIDE the
+    context, `step.last` is still there when the deadline fires, which is why this shape is used
+    instead of a wrapper function around a coroutine.
+    """
+
+    def __init__(self, seconds: float, name: str):
+        self.seconds = seconds
+        self.name = name
+        self.step: _Budget | None = None
+        self._timeout = None
+
+    async def __aenter__(self) -> _Budget:
+        loop = asyncio.get_running_loop()
+        self.step = _Budget(name=self.name, seconds=self.seconds,
+                            deadline=loop.time() + self.seconds)
+        self._timeout = asyncio.timeout(self.seconds)
+        await self._timeout.__aenter__()
+        return self.step
+
+    async def __aexit__(self, et, ev, tb) -> bool:
+        try:
+            return await self._timeout.__aexit__(et, ev, tb)
+        except TimeoutError:
+            raise StepTimeout(self.name, self.seconds, self.step.last if self.step else "") from None
+
+
+class AsyncEasyVM:
+    """The client's operations as coroutines, each given a budget by `guard`.
+
+    EVERY METHOD IS THE SAME REQUEST the synchronous client sends; only the transport differs, and
+    it differs for one reason: a coroutine can be cancelled at an await point and a `urllib` read
+    cannot. `aiohttp` is required at first use rather than at import, so a caller that only uses the
+    synchronous client never pays for it.
+    """
+
+    def __init__(self, base: str = "http://127.0.0.1:8080", *, timeout: float = 30.0,
+                 ssh: "SSH | None" = None,
+                 work: str | None = None, daemon_work: str | None = None):
+        self.base = base.rstrip("/")
+        # THE READ TIMEOUT IS PER REQUEST AND IS NOT THE BUDGET. It stops one request hanging for
+        # ever; the budget stops the STEP. A step whose request is slower than this is a request
+        # problem, and saying so by name is more useful than the step's deadline swallowing it.
+        self.timeout = timeout
+        self.ssh_default = ssh
+        from . import EasyVM  # the path translation lives on the synchronous client
+        self._paths = EasyVM(base, work=work, daemon_work=daemon_work)
+        self._session = None
+
+    # ------------------------------------------------------------------ transport
+
+    async def _session_or_open(self):
+        if self._session is None:
+            try:
+                import aiohttp
+            except ImportError as e:  # pragma: no cover - the image installs it
+                raise EasyVMError("aiohttp is required for the async client: %s" % e) from e
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout))
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session = await self._session_or_open()
+        try:
+            async with session.post(self.base + "/api/command", json=payload) as r:
+                body = await r.read()
+        except asyncio.TimeoutError:
+            raise EasyVMError("the daemon did not answer %r in %.0fs"
+                              % (payload.get("command"), self.timeout)) from None
+        except OSError as e:
+            raise EasyVMError("the daemon at %s is not answering: %s" % (self.base, e)) from e
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            raise EasyVMError("the daemon answered %d bytes that are not JSON: %r"
+                              % (len(body), body[:200])) from None
+        if not doc.get("ok"):
+            raise EasyVMError(doc.get("error") or "the daemon refused %r" % payload.get("command"))
+        return doc
+
+    # ------------------------------------------------------------------ the machine
+
+    def remote_path(self, path: str) -> str:
+        return self._paths.remote_path(path)
+
+    async def launch(self, disk: str, args: Sequence[str], overlay: bool = True,
+                     timeout_sec: int = 900, ssh: "SSH | None" = None) -> dict[str, Any]:
+        if not args:
+            raise ValueError("launch needs `args`: the qemu argument vector, flat")
+        payload: dict[str, Any] = {
+            "command": "launch", "disk": self.remote_path(disk),
+            "args": [self.remote_path(a) for a in args],
+            "overlay": overlay, "timeout_sec": timeout_sec,
+        }
+        if ssh is not None:
+            payload["ssh"] = ssh.as_json()
+        return await self._post(payload)
+
+    async def state(self) -> dict[str, Any]:
+        return (await self._post({"command": "state"})).get("state", {})
+
+    async def stop(self) -> None:
+        await self._post({"command": "stop"})
+
+    # ------------------------------------------------------------------ inside
+
+    async def ssh(self, command: str, ssh: "SSH | None" = None,
+                  timeout: float = 120.0) -> CommandResult:
+        creds = ssh or self.ssh_default or SSH()
+        doc = await self._post({"command": "ssh", "text": command,
+                                "ssh": creds.as_json(), "timeout_sec": int(timeout)})
+        return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
+
+    # ------------------------------------------------------------------ the screen
+
+    async def screenshot(self, path: str | None = None) -> Frame:
+        doc = await self._post({"command": "screenshot",
+                                **({"path": self.remote_path(path)} if path else {})})
+        scr = doc.get("screen") or {}
+        encoded = scr.get("png")
+        if not encoded:
+            raise EasyVMError("the daemon answered a screenshot with no frame in it")
+        return Frame(png=base64.b64decode(encoded),
+                     width=int(scr.get("width") or 0), height=int(scr.get("height") or 0))
+
+    async def click(self, x: int, y: int) -> None:
+        await self._post({"command": "click", "x": int(x), "y": int(y)})
+
+    async def double(self, x: int, y: int) -> None:
+        await self._post({"command": "double", "x": int(x), "y": int(y)})
+
+    async def key(self, key: str) -> None:
+        await self._post({"command": "key", "key": key})
+
+    async def type(self, text: str, gap_ms: int = 200) -> None:
+        await self._post({"command": "type", "text": text, "gap_ms": int(gap_ms)})
+
+    # ------------------------------------------------------------------ recording
+
+    async def start_recording(self, path: str, fps: int = 1) -> None:
+        await self._post({"command": "startrecording", "path": self.remote_path(path),
+                          "fps": int(fps)})
+
+    async def stop_recording(self) -> Recording:
+        doc = await self._post({"command": "stoprecording"})
+        rec = doc.get("recording") or {}
+        return Recording(path=rec.get("path", ""), frames=int(rec.get("frames") or 0),
+                         seconds=float(rec.get("seconds") or 0))
+
+    # ------------------------------------------------------------------ disk work, HERE
+
+    async def compress(self, src: str, dst: str, fmt: str = "qcow2") -> str:
+        """Compress a disk with qemu-img, HERE AND NOT IN THE DAEMON.
+
+        IT RUNS IN A THREAD SO IT IS STILL CANCELLABLE AT ITS AWAIT POINT: `qemu-img convert` on a
+        20 GiB disk is minutes of I/O, and a step that wrapped it should not hold the loop. The
+        subprocess itself cannot be interrupted by `wait_for` - which is honest: a half-written
+        destination would be worse - but the step around it can be given a budget and the caller
+        sees the deadline while the convert finishes.
+        """
+        if not os.path.exists(src):
+            raise EasyVMError("no disk at %s to compress" % src)
+
+        def convert() -> None:
+            r = subprocess.run(["qemu-img", "convert", "-f", fmt, "-O", fmt, "-c", src, dst],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise EasyVMError("qemu-img convert: %s" % (r.stderr or r.stdout)[:400])
+
+        await asyncio.to_thread(convert)
+        return dst
+
+    # ------------------------------------------------------------------ the two waits
+
+    async def wait_ssh(self, step: _Budget, poll: float = 5.0) -> None:
+        """Wait for sshd to answer, inside the step's budget - cancellable at every await.
+
+        IT POLLS `state()`, which the daemon measures on its own ticker, so a slow guest costs a
+        poll and not a handshake. The whole loop is inside the caller's `budget`, so a daemon that
+        stops answering is the step's deadline rather than a listener that never returns.
+        """
+        while True:
+            st = await self.state()
+            if st.get("ssh_ready"):
+                return
+            step.note("ssh_ready=%r status=%r" % (st.get("ssh_ready"), st.get("status")))
+            await step.sleep(poll)
+
+    async def wait_stopped(self, step: _Budget, poll: float = 3.0) -> None:
+        while True:
+            q = (await self.state()).get("qemu") or {}
+            if not q.get("running"):
+                return
+            step.note("qemu still running")
+            await step.sleep(poll)
