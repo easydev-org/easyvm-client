@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "easyvm-client"
+version = "0.1.0"
+description = "Python bindings for an easyvm daemon: launch a machine, drive it, read its screen."
+requires-python = ">=3.11"
+dependencies = [
+    # THE TWO THAT ARE ACTUALLY REQUIRED, and both are optional at import time: `Frame.image`
+    # imports Pillow when it is used, and `read_text` imports pytesseract. A caller that only
+    # launches machines and runs ssh does not need them.
+    "Pillow>=10",
+    "pytesseract>=0.3.10",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+easyvm-run = "easyvm.run:main"
+
+[tool.setuptools.packages.find]
+include = ["easyvm*"]
