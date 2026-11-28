@@ -162,6 +162,28 @@ def test_say_warn_and_error_flush():
         assert w.flushed >= 1, "%s did not flush" % fn.__name__
 
 
+def test_a_step_note_is_printed_and_kept():
+    """`_Budget.note` MUST WRITE THE LINE OUT, not only store it.
+
+    MEASURED on the first sd-linux python leg (run 46186924989): `wait_screen_text` called `note` on
+    every poll and the live log showed three lines and then NINE MINUTES OF SILENCE - because `note`
+    stored the observation in `self.last` and printed nothing. A wait that says nothing is
+    indistinguishable from a hang.
+
+    BOTH HALVES ARE NEEDED: the line, now; and `self.last`, so a timeout's message can quote what the
+    step last saw.
+    """
+    from easyvm.asyncvm import _Budget
+    buf = io.StringIO()
+    b = _Budget(name="wait for vda", seconds=10, deadline=time.monotonic() + 10)
+    with redirect_stdout(buf):
+        b.note("waiting for 'vda'; screen said ''")
+    out = buf.getvalue()
+    assert "waiting for 'vda'" in out, "note printed nothing: %r" % out
+    assert out.startswith("    ["), "note is not indented with a clock: %r" % out
+    assert b.last == "waiting for 'vda'; screen said ''", b.last
+
+
 def main() -> int:
     for name, fn in [
         ("a step prints the clock and the name", test_a_step_prints_the_clock_and_the_name),
@@ -173,6 +195,7 @@ def main() -> int:
         ("a closed pipe does not raise", test_a_closed_pipe_does_not_raise),
         ("no bare print in the package", test_no_bare_print_anywhere_in_the_package),
         ("say/warn/error flush", test_say_warn_and_error_flush),
+        ("a step note is printed and kept", test_a_step_note_is_printed_and_kept),
     ]:
         check(name, fn)
     print("\n%d passed, %d failed" % (PASS, FAIL))

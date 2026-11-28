@@ -84,8 +84,21 @@ class _Budget:
     last: str = ""
 
     def note(self, what: str) -> None:
-        """Record what this step last observed, so a timeout can say it."""
+        """Record what this step last observed - AND PRINT IT, WITH THE CLOCK.
+
+        MEASURED on the first sd-linux python leg (run 46186924989): `wait_screen_text` called this
+        method on every poll and the live log showed NOTHING for nine minutes - three lines, then
+        silence. The bug is here: this stored the observation in `self.last` and never wrote it out,
+        so the "which page is it on" line that `easyvm.progress.note` exists to print was never
+        printed. A wait that says nothing is indistinguishable from a hang, which is exactly what the
+        nine minutes looked like.
+
+        THE STORED VALUE IS STILL KEPT: a timeout's message quotes it (`StepTimeout.last`), and that
+        is the other half of the same need - now and later.
+        """
         self.last = what
+        from .progress import note as _print
+        _print(what)
 
     async def sleep(self, seconds: float) -> None:
         """Sleep, but never past the deadline - so a 600s budget is not stretched by a 900s nap."""

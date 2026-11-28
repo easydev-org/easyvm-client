@@ -205,11 +205,91 @@ def test_every_generated_script_is_a_leg():
     print("       all generated legs declare NEEDS, DISK and ARGS")
 
 
+def test_every_generated_argv_carries_its_machine():
+    """`-machine` IS NOT IN `args:` AND A VERBATIM ARGV MUST CARRY IT.
+
+    MEASURED on run 46182730862, after six CI failures and a new qemu.log:
+
+        qemu-system-x86_64: warning: TCG doesn't support requested feature: CPUID[eax=01h]...
+
+    TCG IS SOFTWARE EMULATION. The walk writes the machine on the `boot:` step's OWN line and
+    `args:` holds only the devices; a walkthrough engine added `-machine` itself, `launch` adds
+    nothing, so a generated script without it starts qemu on a default machine with NO ACCELERATOR -
+    and the boot then takes longer than any budget to reach a QMP socket.
+
+    THIS IS A REGRESSION GUARD ON THE MOST EXPENSIVE BUG IN THIS MIGRATION: six legs failed on it and
+    every message pointed elsewhere.
+    """
+    import importlib.util
+    checked = 0
+    paths = list(pathlib.Path("/root/sd-microvm").glob("prepare/*/walkthrough.py"))
+    paths += list(pathlib.Path("/root/sd-linux").glob("*/steps/*.py"))
+    for f in sorted(paths):
+        if f.name in ("prepare.py", "reading-example.py", "install.py"):
+            continue
+        spec = importlib.util.spec_from_file_location("leg_" + f.stem + f.parent.name.replace("-","_"), f)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        args = getattr(m, "ARGS", None)
+        if not args:
+            continue
+        checked += 1
+        assert "-machine" in args, "%s has no -machine: qemu would boot under TCG" % f
+        # AND IT IS FIRST, with the machine string the walk measured.
+        assert args[0] == "-machine", "%s puts -machine at %r" % (f, args[0])
+        assert isinstance(args[1], str) and "accel=" in args[1], \
+            "%s names machine %r, which has no accelerator" % (f, args[1])
+        # `-serial` IS NOT ASSERTED HERE ANY MORE, AND THAT IS THE POINT: the ENGINE adds
+        # `-serial file:<work>/console.log` to a verbatim vector that has none, because `/api/state`
+        # promises that file exists. A script that named the path would be a second copy of
+        # `run.ConsolePath`, and the two would drift. The engine's own test covers it
+        # (`TestHasSerialDistinguishesTheConsoleFromTheAgentPort`).
+    assert checked > 20, "only %d legs were checked" % checked
+    print("       %d legs carry `-machine <accel=...>` first" % checked)
+
+
+def test_a_pci_video_device_has_a_pci_bus():
+    """`virtio-vga` IS A PCI DEVICE AND `pcie=off` GIVES IT NO BUS.
+
+    MEASURED locally, after the change from `isa-vga`/`virtio-gpu-pci` to `virtio-vga` on every
+    guest:
+
+        qemu-system-x86_64: -device virtio-vga,xres=1024,yres=768: No 'PCI' bus found for device
+                            'virtio-vga'
+
+    A machine with `pcie=off` has no bus to attach it to, and qemu refuses to start. Three alpine
+    console walks were left in that state by the device swap - `measure`, `vga-console` and `verify` -
+    because they used `isa-vga` (an ISA device) and were moved to a PCI one.
+
+    THIS IS THE CHECK THAT WOULD HAVE CAUGHT IT WITHOUT A RUN.
+    """
+    import importlib.util
+    import re
+    checked = 0
+    for base in ("/root/sd-microvm", "/root/sd-linux"):
+        for f in sorted(pathlib.Path(base).rglob("*.py")):
+            text = f.read_text()
+            m = re.search(r"^MACHINE = '([^']+)'", text, re.M)
+            if not m:
+                continue
+            machine = m.group(1)
+            if "virtio-vga" not in text and "virtio-gpu-pci" not in text:
+                continue
+            checked += 1
+            assert "pcie=on" in machine or "q35" in machine, \
+                ("%s draws on a PCI video device but its machine is %r, which has no PCI bus: "
+                 "qemu answers `No 'PCI' bus found`" % (f, machine))
+    assert checked >= 20, "only %d PCI-video legs were checked" % checked
+    print("       %d PCI-video legs have a PCI bus" % checked)
+
+
 def main() -> int:
     for name, fn in [
         ("a console leg launches, waits and stops", test_a_console_script_launches_waits_and_stops),
         ("a desktop leg asserts on the frame", test_a_desktop_script_asserts_on_the_screen),
         ("every generated file is a leg", test_every_generated_script_is_a_leg),
+        ("every argv carries its machine", test_every_generated_argv_carries_its_machine),
+        ("a PCI video device has a PCI bus", test_a_pci_video_device_has_a_pci_bus),
     ]:
         check(name, fn)
     print("\n%d passed, %d failed" % (PASS, FAIL))
