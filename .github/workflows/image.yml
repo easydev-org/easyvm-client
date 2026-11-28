@@ -38,6 +38,12 @@ jobs:
           docker run --rm --entrypoint python3 "ghcr.io/${{ github.repository }}:$tag" -c \
             'import easyvm; print("client", easyvm.__version__)'
           docker run --rm --entrypoint easyvm-run "ghcr.io/${{ github.repository }}:$tag" --help
+          # THE ASYNC RUNNER AND ITS TRANSPORT, because every stage leg uses them now. `aiohttp` is
+          # not optional at import time for the async client, so its absence would be a leg that
+          # fails at `budget(600, ...)` with a message about a missing module.
+          docker run --rm --entrypoint easyvm-run-async "ghcr.io/${{ github.repository }}:$tag" --help
+          docker run --rm --entrypoint python3 "ghcr.io/${{ github.repository }}:$tag" -c \
+            'import aiohttp, easyvm.asyncvm; print("async transport", aiohttp.__version__)'
 
       - name: tesseract and qemu-img must be in the image
         run: |
