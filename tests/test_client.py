@@ -63,6 +63,13 @@ def test_screenshot_returns_the_png_and_the_size(vm):
     assert (f.width, f.height) == (2, 2)
 
 
+def test_screenshot_is_one_request_carrying_the_frame(vm, daemon):
+    before = len(daemon.calls)
+    frame = vm.screenshot()
+    assert len(daemon.calls) - before == 1, "a second GET is a second screendump"
+    assert frame.png.startswith(b"\x89PNG")
+
+
 def test_screenshot_saves_to_the_path_it_is_given(vm, tmp_path):
     out = tmp_path / "shot.png"
     vm.screenshot(save=str(out))

@@ -31,13 +31,13 @@ NO HIDDEN RETRIES
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 import subprocess
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
@@ -177,13 +177,58 @@ class EasyVM:
     """
 
     def __init__(self, base: str = "http://127.0.0.1:8080", timeout: float = 30.0,
-                 ssh: "SSH | None" = None):
+                 ssh: "SSH | None" = None,
+                 work: str | None = None, daemon_work: str | None = None):
         self.base = base.rstrip("/")
         self.timeout = timeout
         # THE DEFAULT CREDENTIALS ARE THE CLIENT'S, NOT THE DAEMON'S. A script that drives a dozen
         # commands against one guest may set them once here; the daemon still receives them on every
         # request and still keeps none of them.
         self.ssh_default = ssh
+        # THE SAME DIRECTORY HAS TWO NAMES WHEN THE DAEMON IS ANOTHER CONTAINER.
+        #
+        #	work         what THIS process - the script, qemu-img, the uploader - calls it
+        #	daemon_work  what the DAEMON calls it, because its own `--work` is a different mount
+        #
+        # MEASURED in a `container:` job with the daemon in `services:` (probe run 46164305962): the
+        # job sees the workspace at `/__w/easyvm/easyvm`, the daemon sees the same bytes at `/work`,
+        # and a volume line pinned them to one host directory. A path handed to the daemon in the
+        # job's spelling would name nothing inside the daemon, and a `vm.compress` run in the
+        # daemon's spelling would name nothing on this side.
+        #
+        # SO EVERY PATH THIS CLASS SENDS IS TRANSLATED, AND EVERY PATH IT OPENS LOCALLY IS NOT.
+        # `None` on either side disables translation, which is right when both are the same process
+        # (`docker run` with `-v $PWD:/work`, where the script also calls it `/work`).
+        self.work = work.rstrip("/") if work else None
+        self.daemon_work = daemon_work.rstrip("/") if daemon_work else None
+
+    # ------------------------------------------------------------------ paths
+
+    def local_path(self, path: str) -> str:
+        """A path as THIS process should open it."""
+        return path
+
+    def remote_path(self, path: str) -> str:
+        """A path as the DAEMON should open it: `local` translated to its own work directory.
+
+        IT ALSO HANDLES THE SPELLING A QEMU ARGUMENT USES. A `-drive` value is `file=/work/disk.qcow2,if=none`,
+        so a whole-string compare misses it and the guest is pointed at a path that exists only on
+        this side. MEASURED by a test that sent `file=/__w/repo/repo/disk.qcow2` and got it back
+        unchanged.
+        """
+        if not path:
+            return path
+        p = str(path)
+        if not self.work or not self.daemon_work or self.work == self.daemon_work:
+            return p
+        if p.startswith("file="):
+            return "file=" + self.remote_path(p[len("file="):])
+        if p == self.work:
+            return self.daemon_work
+        prefix = self.work.rstrip("/") + "/"
+        if p.startswith(prefix):
+            return self.daemon_work + p[len(self.work):]
+        return p
 
     # ------------------------------------------------------------------ transport
 
@@ -231,7 +276,8 @@ class EasyVM:
         """
         if not args:
             raise ValueError("launch needs `args`: the qemu argument vector, flat")
-        payload: dict[str, Any] = {"command": "launch", "disk": disk, "args": list(args),
+        payload: dict[str, Any] = {"command": "launch", "disk": self.remote_path(disk),
+                                   "args": [self.remote_path(a) for a in args],
                                    "overlay": overlay, "timeout_sec": timeout_sec}
         if ssh is not None:
             payload["ssh"] = ssh.as_json()
@@ -275,20 +321,23 @@ class EasyVM:
     # ------------------------------------------------------------------ the screen
 
     def screenshot(self, path: str | None = None, save: str | None = None) -> Frame:
-        """Capture the screen.
+        """Capture the screen. ONE capture, ONE request, and the bytes come back with it.
 
-        `path` NAMES A FILE ON THE DAEMON and the bytes are then read back from THAT file, so the
-        image in hand is exactly the one this call captured - not a second capture a few
-        milliseconds later on a guest that is animating. `save` WRITES IT HERE. They are two
-        different things and conflating them was a bug the self-test caught: a caller asking for
-        `path="/work/shot.png"` got a frame in memory and no file on its own side.
+        THE FRAME IS IN THE RESPONSE, base64-decoded here, so there is no second `GET /screen.png`
+        that would run a second `screendump` - on a guest that is animating those are two different
+        pictures, and a comparison against a reference wants the one it asked for.
+
+        `path` NAMES A FILE THE DAEMON ALSO WRITES, for a post-mortem; `save` WRITES IT HERE. They
+        are two different things and conflating them was a bug the self-test caught: a caller asking
+        for `path="/work/shot.png"` got a frame in memory and no file on its own side.
         """
-        doc = self._post({"command": "screenshot", **({"path": path} if path else {})})
+        doc = self._post({"command": "screenshot",
+                          **({"path": self.remote_path(path)} if path else {})})
         scr = doc.get("screen") or {}
-        if path:
-            png = self._get("/api/frame?path=" + urllib.parse.quote(str(path)))
-        else:
-            png = self._get("/screen.png")
+        encoded = scr.get("png")
+        if not encoded:
+            raise EasyVMError("the daemon answered a screenshot with no frame in it")
+        png = base64.b64decode(encoded)
         frame = Frame(png=png, width=int(scr.get("width") or 0), height=int(scr.get("height") or 0))
         if save:
             frame.save(save)
@@ -340,7 +389,8 @@ class EasyVM:
         QMP connection that owns the machine, and a client polling `screenshot` would compete with
         its own clicks for that connection.
         """
-        self._post({"command": "startrecording", "path": path, "fps": int(fps)})
+        self._post({"command": "startrecording", "path": self.remote_path(path),
+                    "fps": int(fps)})
 
     def stop_recording(self) -> Recording:
         doc = self._post({"command": "stoprecording"}, timeout=self.timeout * 4)

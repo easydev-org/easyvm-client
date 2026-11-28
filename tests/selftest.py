@@ -83,6 +83,12 @@ def main() -> int:
             assert f.png.startswith(b"\x89PNG")
             assert (f.width, f.height) == (2, 2)
 
+        def screenshot_is_one_request_with_the_frame_in_it():
+            n = len(d.calls)
+            f = vm.screenshot(save=None)
+            assert len(d.calls) - n == 1, "screenshot must be ONE request; it sent %d" % (len(d.calls) - n)
+            assert f.png.startswith(b"\x89PNG"), "the frame must arrive base64-decoded"
+
         def screenshot_saves():
             import tempfile
             p = pathlib.Path(tempfile.mkdtemp()) / "s.png"
@@ -126,6 +132,24 @@ def main() -> int:
             vm.click(10, 20)
             assert len(d.calls) - n == 1
 
+        def paths_are_translated_only_for_the_daemon():
+            # THE BUG THE PROBE WOULD HAVE HIT: two containers, one directory, two names.
+            two = EasyVM(d.url, timeout=5, work="/__w/repo/repo", daemon_work="/work")
+            assert two.remote_path("/__w/repo/repo/disk.qcow2") == "/work/disk.qcow2"
+            assert two.remote_path("/__w/repo/repo") == "/work"
+            assert two.remote_path("/etc/passwd") == "/etc/passwd"
+            # ONE PROCESS: both names are the same, so nothing is rewritten.
+            one = EasyVM(d.url, timeout=5, work="/work", daemon_work="/work")
+            assert one.remote_path("/work/disk.qcow2") == "/work/disk.qcow2"
+
+        def launch_sends_the_daemon_spelling_of_the_disk():
+            two = EasyVM(d.url, timeout=5, work="/__w/repo/repo", daemon_work="/work")
+            two.launch(disk="/__w/repo/repo/disk.qcow2",
+                       args=["-drive", "file=/__w/repo/repo/disk.qcow2"], overlay=False)
+            c = d.calls[-1]
+            assert c["disk"] == "/work/disk.qcow2", c["disk"]
+            assert c["args"][1] == "file=/work/disk.qcow2", c["args"]
+
         def type_sends_measured_gap():
             vm.type("admin1")
             assert d.calls[-1]["gap_ms"] == 200
@@ -141,6 +165,7 @@ def main() -> int:
             ("launch_without_args_is_refused_locally", launch_without_args_is_refused_locally),
             ("a_refusal_becomes_an_error", a_refusal_becomes_an_error),
             ("screenshot_returns_png_and_size", screenshot_returns_png_and_size),
+            ("screenshot_is_one_request_with_the_frame_in_it", screenshot_is_one_request_with_the_frame_in_it),
             ("screenshot_saves", screenshot_saves),
             ("wait_ssh_returns_when_ready", wait_ssh_returns_when_ready),
             ("wait_ssh_raises_with_last_seen", wait_ssh_raises_with_last_seen),
@@ -149,6 +174,8 @@ def main() -> int:
             ("ssh_returns_status_and_output", ssh_returns_status_and_output),
             ("poweroff_stops_the_machine", poweroff_stops_the_machine),
             ("no_hidden_retry", no_hidden_retry),
+            ("paths_are_translated_only_for_the_daemon", paths_are_translated_only_for_the_daemon),
+            ("launch_sends_the_daemon_spelling_of_the_disk", launch_sends_the_daemon_spelling_of_the_disk),
             ("type_sends_measured_gap", type_sends_measured_gap),
             ("unreachable_daemon_is_an_error", unreachable_daemon_is_an_error),
         ]:

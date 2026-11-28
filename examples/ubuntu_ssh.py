@@ -62,6 +62,10 @@ def run(vm, work: pathlib.Path) -> None:
     if not disk.exists():
         raise SystemExit("no disk at %s - the pull step must run first" % disk)
 
+    # `out` IS A NAME, NOT A PATH, and it is joined to THIS side's work directory: `vm.compress`
+    # runs qemu-img in the job's container, where the shared directory has the job's own name.
+    # Everything SENT to the daemon goes through `vm.remote_path`, so the same file is named `/work`
+    # on that side - see the two names in `stage-python.yml`.
     out = work / os.environ.get("out", "linux-ubuntu-ssh.qcow2")
     video = work / "ssh.mp4"
 
@@ -71,6 +75,8 @@ def run(vm, work: pathlib.Path) -> None:
     # the `ssh=` on `launch` is only so the readiness probe can answer `state()["ssh_ready"]`.
     creds = SSH(user=os.environ.get("user", "vmuser"),
                 password=os.environ.get("password", "admin1"))
+    # THE DAEMON'S SPELLING IS NOT THIS SIDE'S. `ubuntu_args` builds `file=<the disk this process
+    # sees>`; `launch` translates the whole vector, so the guest is pointed at the daemon's `/work`.
     vm.launch(disk=str(disk), args=ubuntu_args(str(disk)), overlay=False, timeout_sec=900, ssh=creds)
     vm.start_recording(str(video))
 

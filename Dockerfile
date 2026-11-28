@@ -18,11 +18,25 @@ FROM python:3.13-slim
 
 # `tesseract-ocr` is a system package; `pytesseract` is only the wrapper and cannot work without
 # it. `qemu-utils` carries qemu-img. Installed here so that a run installs nothing.
+#
+# `curl` IS HERE BECAUSE THIS IMAGE IS ALSO A CI JOB CONTAINER. A `container:` job runs every step of
+# the workflow inside ONE image, so the tools the pipeline's own scripts use have to be in it -
+# `.github/pull-artifact.sh` is three curl calls and a sed, and without curl the pull step fails with
+# `curl: not found` while the registry was perfectly reachable. MEASURED first on the two-container
+# probe, which failed for exactly this reason before curl was added.
+#
+# `git` IS HERE FOR THE SAME REASON, AND IT REPLACES `actions/checkout`. A `uses:` step in a
+# `container:` job runs the action's node entrypoint inside the container, and this image has no
+# node - so checkout cannot run here at all. The repository's own files (a walkthrough `.py`,
+# `scripts/seed-ssh.sh`, `.github/pull-artifact.sh`) are fetched with one `git clone`, which needs no
+# runtime but git itself.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       tesseract-ocr \
       tesseract-ocr-eng \
       qemu-utils \
+      curl \
+      git \
       ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 

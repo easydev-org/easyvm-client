@@ -47,7 +47,7 @@ class FakeDaemon:
                 self.wfile.write(body)
 
             def do_GET(self):
-                if self.path.startswith("/screen.png") or self.path.startswith("/api/frame"):
+                if self.path.startswith("/screen.png"):
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Content-Length", str(len(PNG_2x2)))
@@ -102,8 +102,12 @@ class FakeDaemon:
             return {"ok": True, "state": self.state}
 
         if cmd == "screenshot":
+            # THE FRAME TRAVELS IN THE RESPONSE, base64. A fake that answered without one would let
+            # a client that still fetched /screen.png pass a test it should fail.
+            import base64
             return {"ok": True, "screen": {"path": req.get("path", "/work/f.png"),
-                                           "width": 2, "height": 2}}
+                                           "width": 2, "height": 2,
+                                           "png": base64.b64encode(PNG_2x2).decode()}}
 
         if cmd == "startrecording":
             self.recording = {"path": req.get("path", ""), "frames": 0, "seconds": 0.0}

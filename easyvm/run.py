@@ -53,7 +53,10 @@ def load(path: pathlib.Path):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="easyvm-run")
     ap.add_argument("script", help="the walkthrough .py to run")
-    ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
+    ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"),
+                    help="the directory THIS process sees the shared work at")
+    ap.add_argument("--daemon-work", default=os.environ.get("EASYVM_DAEMON_WORK", ""),
+                    help="the name the DAEMON calls the same directory; empty means the same as --work")
     ap.add_argument("--daemon", default=os.environ.get("EASYVM_DAEMON", "http://127.0.0.1:8080"))
     ap.add_argument("--var", action="append", default=[], metavar="K=V",
                     help="a value the script reads with os.environ or ctx.var()")
@@ -70,7 +73,12 @@ def main(argv=None) -> int:
         os.environ[k] = v
     os.environ.setdefault("EASYVM_WORK", a.work)
 
-    vm = EasyVM(a.daemon)
+    # TWO NAMES FOR ONE DIRECTORY, WHEN THE DAEMON IS ANOTHER CONTAINER. `--work` is what a script
+    # and qemu-img must use; `--daemon-work` is what the request payloads must name.
+    daemon_work = a.daemon_work or a.work
+    if daemon_work != a.work:
+        print("work=%s (the daemon calls it %s)" % (a.work, daemon_work))
+    vm = EasyVM(a.daemon, work=a.work, daemon_work=daemon_work)
     wait_for_daemon(vm)
 
     started = time.monotonic()
