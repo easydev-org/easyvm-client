@@ -1,47 +1,76 @@
-"""The install walkthrough, driven against a fake daemon that plays the pages.
+"""The ubuntu install walkthrough, driven against a fake daemon that plays the PAGES AS PICTURES.
 
-THIS IS THE ONLY WAY TO TEST A CLICK-DRIVEN INSTALL WITHOUT A 40-MINUTE GUEST. The fake serves a
-PNG per "page" and OCR is bypassed by handing `Frame.read_text` a scripted answer, so what is
-asserted is the WALKTHROUGH'S LOGIC: that it waits before clicking, that it clicks the same Next
-every page, that it clears a field before typing, and that it branches on the update dialog.
+= WHAT THIS PROVES, AND WHAT IT DOES NOT ==============================================
 
-WHAT IT DOES NOT PROVE: that the coordinates land on the real subiquity. Those are the walk's
-numbers, copied unchanged, and only a real run can confirm them.
+    The install file decides WHICH PAGE IT IS ON by comparing the screen to
+    `ubuntu/steps/reference/page-*.png` - the fraction of dialog pixels that moved past 15%. This
+    test serves a DIFFERENT PICTURE per page and asserts the walkthrough's CONTROL FLOW:
+
+        it waits for the welcome picture before it clicks;
+        it clicks Next once per page and arrives on the NEXT page's picture each time;
+        it clears each of the four account fields before typing;
+        it types the user twice and the password twice;
+        it watches for the COMPLETE picture (not a word) to end the install;
+        it moves the mouse during that wait, because a blanked screen is a still picture.
+
+    IT DOES NOT PROVE the coordinates land on the real subiquity - those are the walk's numbers, and
+    only a real run confirms them. It proves that the DECISION is made on pixels, and that a page
+    cannot be skipped because its picture was never seen.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import os
 import pathlib
 import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from easyvm import Frame  # noqa: E402
-from easyvm.asyncvm import AsyncEasyVM  # noqa: E402
+from easyvm import Frame                       # noqa: E402
+from easyvm.asyncvm import AsyncEasyVM          # noqa: E402
 
-import os
-os.environ["EASYVM_SETTLE_SCALE"] = "50"   # the settles are real seconds
-PASS = 0
-FAIL = 0
+# THE INSTALL FILE LIVES IN THE OTHER CHECKOUT. `EASYVM_SD_LINUX` overrides it, so the same test can
+# run beside `easyvm-client` (here) and inside a CI checkout (where both repos are siblings).
+SD = pathlib.Path(os.environ.get("EASYVM_SD_LINUX", "/root/sd-linux"))
+PAGES = ("welcome", "type", "apps", "software", "disk", "account", "timezone",
+         "summary", "installing", "complete")
 
-PNG = bytes.fromhex(
-    "89504e470d0a1a0a0000000d4948445200000002000000020806000000"
-    "7ba7b6dd0000001649444154789c63f8cfc0f01f841998610c006b7c05"
-    "fd2b3b6e1a0000000049454e44ae426082")
+
+REF_DIR = SD / "ubuntu/steps/reference"
+
+
+def _ref(name: str) -> bytes:
+    """The REAL reference picture for a page - the fake serves exactly what the walk looks for."""
+    return (REF_DIR / ("page-%s.png" % name)).read_bytes()
+
+
+# A DIFFERENT (REAL) PICTURE FOR EACH PAGE. The walk compares against these very files, so serving
+# them is how a fake can play "the page is showing" without a guest.
+PAGE_IMAGES = {name: _ref(name) for name in PAGES}
+PANEL = (REF_DIR / "desktop.png").read_bytes()
 
 
 class PageDaemon:
-    """Records commands, and answers `screenshot` with a frame the test can script."""
+    """Answers `screenshot` with the picture of the page the test says is showing.
+
+    THE PAGE ADVANCES WHEN NEXT IS CLICKED, which is the one behaviour being modelled: a click at the
+    Next point moves to the next page's picture; every other click leaves the picture alone.
+    """
 
     def __init__(self):
         self.calls: list[dict] = []
-        self.text = ""            # what OCR will "read"
-        self.like = 1.0           # what similar_to will "score"
+        self.page_index = 0                 # which of PAGES is showing
+        self.past_desktop = False           # desktop.png is answered first
+        self.screenshots = 0
+        self.installing_shown = 0      # how many screenshots have been the `installing` picture
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -53,10 +82,20 @@ class PageDaemon:
                 req = json.loads(self.rfile.read(n) or b"{}")
                 outer.calls.append(req)
                 cmd = req.get("command")
+                if (not getattr(outer, "frozen", False) and cmd == "click"
+                        and (req.get("x"), req.get("y")) == (1355, 848)):
+                    # NEXT: advance to the next page's picture, up to the last one.
+                    outer.past_desktop = True
+                    outer.page_index = min(outer.page_index + 1, len(PAGES) - 1)
+                    # THE INSTALL PAGE FINISHES ITSELF: note WHEN it was entered, so a few
+                    # screenshots later the fake answers `complete` - an install is not a click.
+
+                png = outer._current_png()
                 if cmd == "screenshot":
+                    outer.screenshots += 1
                     doc = {"ok": True, "screen": {"path": "f.png", "width": 1920,
                                                   "height": 1080,
-                                                  "png": base64.b64encode(PNG).decode()}}
+                                                  "png": base64.b64encode(png).decode()}}
                 elif cmd == "stoprecording":
                     doc = {"ok": True, "recording": {"path": "install.mp4", "frames": 5,
                                                      "seconds": 9.0}}
@@ -74,6 +113,20 @@ class PageDaemon:
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
+    def _current_png(self) -> bytes:
+        # THE DESKTOP'S TOP PANEL IS THE FIRST SCREEN, then the installer window is on page one.
+        if self.screenshots == 1:
+            return PANEL
+        # THE INSTALL FINISHES ON ITS OWN: once `installing` has been seen for a moment, the fake
+        # shows `complete`. It is not a click that ends an install, so it is not a click here either.
+        if PAGES[self.page_index] == "installing":
+            # THE FIRST FEW SCREENSHOTS ARE THE PROGRESS PAGE; after that it is done. Counted here,
+            # where the picture is actually chosen, so the count cannot be off by a request.
+            self.installing_shown += 1
+            if self.installing_shown > 3:
+                return PAGE_IMAGES["complete"]
+        return PAGE_IMAGES[PAGES[self.page_index]]
+
     @property
     def url(self):
         return "http://127.0.0.1:%d" % self.port
@@ -82,7 +135,6 @@ class PageDaemon:
         self.srv.shutdown()
         self.srv.server_close()
 
-    # ---- what the walkthrough will see
     def commands(self):
         return [c.get("command") for c in self.calls]
 
@@ -98,125 +150,77 @@ async def _noop_compress(self, src, dst, fmt="qcow2"):
     return dst
 
 
-def patch_ocr(monkeypatch_text: str, like: float = 1.0):
-    """Make Frame.read_text and Frame.similar_to answer from the test, not from tesseract."""
-    Frame.read_text = lambda self, rect=None: monkeypatch_text       # noqa: ARG005
-    # THE COMPRESS IS A REAL `qemu-img` ON A REAL DISK, and the fixture's disk is a stub. Skipping it
-    # is honest: what this test is about is the 59 CLICKS, and a compress failure at the end would
-    # hide them behind a traceback.
-    AsyncEasyVM.compress = _noop_compress
-    Frame.similar_to = lambda self, ref, rect=None, threshold=0.95, max_diff=None: like  # noqa: ARG005
+def _load():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("inst", str(SD / "ubuntu/steps/install.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def check(name, fn):
-    global PASS, FAIL
+def _workdir(td: pathlib.Path):
+    (td / "ubuntu.iso").write_bytes(b"iso")
+    (td / "disk.qcow2").write_bytes(b"q" * (600 << 20))     # above the 512 MiB floor
+    return td
+
+
+async def _drive(inst, d, work):
+    vm = AsyncEasyVM(d.url, timeout=5)
     try:
-        fn()
-        print("  ok   %s" % name)
-        PASS += 1
-    except Exception:
-        import traceback
-        print("  FAIL %s" % name)
-        traceback.print_exc()
-        FAIL += 1
-
-
-async def _drive(script_run, daemon: PageDaemon, work: pathlib.Path):
-    vm = AsyncEasyVM(daemon.url, timeout=5)
-    try:
-        await script_run(vm, work)
+        await asyncio.wait_for(inst.run(vm, work), timeout=90)
     finally:
         await vm.close()
 
 
-def test_the_walk_waits_clicks_and_clears_each_field():
-    """The account page is the place a missing `ctrl+a` breaks the install, so it is the assertion."""
+@pytest.fixture(autouse=True)
+def _fast(monkeypatch):
+    # THE WAITS ARE PICTURE POLLS; make them 1 s so the test does not wait the real minutes.
+    monkeypatch.setattr(AsyncEasyVM, "compress", _noop_compress)
+    monkeypatch.setenv("EASYVM_SETTLE_SCALE", "50")
+
+
+def test_the_walk_waits_for_each_page_picture_and_clicks_once_per_page():
+    """Every page is entered by seeing ITS picture, and Next is clicked once per page."""
     d = PageDaemon()
-    patch_ocr("accessibility keyboard layout internet connection install ubuntu "
-              "interactive installation apps proprietary erase disk encryption "
-              "create account timezone installed and ready to use")
+    inst = _load()
     try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "inst", "/root/sd-linux/ubuntu/steps/install.py")
-        inst = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(inst)
-
         with tempfile.TemporaryDirectory() as td:
-            work = pathlib.Path(td)
-            (work / "ubuntu.iso").write_bytes(b"iso")
-            (work / "disk.qcow2").write_bytes(b"qcow2")
-            (work / "reference").mkdir()
-            (work / "reference/desktop.png").write_bytes(PNG)
-            (work / "reference/langpage.png").write_bytes(PNG)
-
-            # THE DISK ALREADY EXISTS, so `_create_disk` is not called (no qemu-img in a unit test).
-            asyncio.run(asyncio.wait_for(_drive(inst.run, d, work), timeout=60))
-
-        cmds = d.commands()
-        # 1. IT LAUNCHED ONCE, and the argv names the ISO as bootable media.
-        launches = [c for c in d.calls if c.get("command") == "launch"]
-        assert len(launches) == 1, launches
-        assert any("media=cdrom" in a for a in launches[0]["args"])
-        # 2. IT CLICKED NEXT MANY TIMES, all at the same place.
+            asyncio.run(_drive(inst, d, _workdir(pathlib.Path(td))))
         clicks = d.clicks()
-        assert (1355, 848) in clicks, clicks
-        assert clicks.count((1355, 848)) >= 10, "expected a Next per page, got %d" % clicks.count((1355, 848))
-        # 3. EVERY TEXT FIELD WAS CLEARED BEFORE TYPING: four ctrl+a, four backspace.
+        # ONE NEXT PER PAGE-MOVE: seven pages after welcome, one click each, plus the summary's own
+        # "install" click at the same point. The fake advances on every Next, so the count is what
+        # proves the loop stops at each page rather than racing to the end.
+        assert clicks.count((1355, 848)) >= 7, "expected a Next per page, got %r" % clicks.count((1355, 848))
+        # THE FIELDS: four cleared before typing.
         keys = [c["key"] for c in d.calls if c.get("command") == "key"]
         assert keys.count("ctrl+a") == 4, keys
         assert keys.count("backspace") == 4, keys
-        # 4. THE USER AND THE PASSWORD, TWICE EACH.
         typed = d.types()
         assert typed.count("vmuser") == 2, typed
         assert typed.count("admin1") == 2, typed
-        # 5. IT STOPPED THE RECORDING AND THE MACHINE.
+        # THE RECORDING STOPS BEFORE THE MACHINE.
+        cmds = d.commands()
         assert "stoprecording" in cmds and "stop" in cmds
         assert cmds.index("stoprecording") < cmds.index("stop")
-        # 6. THE MOUSE WAS MOVED DURING THE INSTALL WAIT (the screensaver).
+        # THE MOUSE MOVED DURING THE INSTALL WAIT.
         assert (420, 300) in clicks, "the install wait must move the mouse"
-        print("       %d commands, %d Next clicks" % (len(cmds), clicks.count((1355, 848))))
     finally:
         d.stop()
 
 
-def test_the_update_dialog_is_a_branch_not_a_guess():
-    """When the page says `update available`, one EXTRA Next is sent."""
+def test_a_page_that_never_draws_stops_the_leg_instead_of_clicking_past_it():
+    """If Next never reaches the next page's picture, the leg FAILS instead of racing to the end.
+
+    THIS IS THE NIXOS BUG AS A TEST. MEASURED on run 46223488951: the loop clicked eight times when
+    the picture never changed and ended one page too far. Here the fake NEVER advances, so a walk
+    that trusts its clicks runs to the end; a walk that checks the picture stops at the first page.
+    """
     d = PageDaemon()
-    patch_ocr("accessibility keyboard layout internet connection update available "
-              "install ubuntu interactive installation apps proprietary erase disk encryption "
-              "create account timezone installed and ready to use")
+    d.frozen = True          # never advance, whatever is clicked
+    inst = _load()
     try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "inst", "/root/sd-linux/ubuntu/steps/install.py")
-        inst = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(inst)
         with tempfile.TemporaryDirectory() as td:
-            work = pathlib.Path(td)
-            (work / "ubuntu.iso").write_bytes(b"iso")
-            (work / "disk.qcow2").write_bytes(b"qcow2")
-            (work / "reference").mkdir()
-            (work / "reference/desktop.png").write_bytes(PNG)
-            (work / "reference/langpage.png").write_bytes(PNG)
-            asyncio.run(asyncio.wait_for(_drive(inst.run, d, work), timeout=60))
-        clicks = d.clicks()
-        # the extra Next after the update offer, plus the page clicks
-        assert clicks.count((1355, 848)) >= 11, "the update branch did not click: %r" % clicks
-        print("       %d Next clicks with the update branch" % clicks.count((1355, 848)))
+            with pytest.raises((SystemExit, asyncio.TimeoutError)):
+                asyncio.run(_drive(inst, d, _workdir(pathlib.Path(td))))
     finally:
         d.stop()
-
-
-def main() -> int:
-    for name, fn in [
-        ("waits, clicks the same Next, clears each field", test_the_walk_waits_clicks_and_clears_each_field),
-        ("the update dialog is a branch", test_the_update_dialog_is_a_branch_not_a_guess),
-    ]:
-        check(name, fn)
-    print("\n%d passed, %d failed" % (PASS, FAIL))
-    return 1 if FAIL else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

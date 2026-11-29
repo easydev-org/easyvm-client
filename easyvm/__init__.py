@@ -194,6 +194,89 @@ class Frame:
         m = a.mean()
         return float(np.abs(a - m).mean())
 
+    def similarity_to_frame(self, other: "Frame", rect: Sequence[int] | None = None) -> float:
+        """How much this frame looks like ANOTHER FRAME: 1.0 is identical, 0 is maximally different.
+
+        THIS IS THE METRIC `similar_to` USES, TAKEN BETWEEN TWO CAPTURES INSTEAD OF A CAPTURE AND A
+        PNG ON DISK. Mean absolute difference over the greyscale pixels, normalised - stated because
+        "similarity" has a dozen definitions and a caller must know which one it got.
+
+        WHY IT EXISTS. MEASURED on nixos (run 46223488951): a page was identified by OCR words, the
+        login page carried the same word as the users page, and the leg clicked one page too far.
+        TEXT IS A LOSSY SUMMARY OF A PICTURE - two different pages can say the same word, and a page
+        that is only half painted says a word it is about to replace. The pixels do not have that
+        problem: a page that changed IS a different page, and a page that stopped changing has
+        finished painting. So a caller compares PICTURES, and keeps OCR for what only OCR can do
+        (reading a value somebody typed).
+        """
+        from PIL import Image
+        import io
+        import numpy as np
+
+        a = self.image.convert("L")
+        b = Image.open(io.BytesIO(other.png)).convert("L")
+        if rect is not None:
+            x1, y1, x2, y2 = rect
+            a = a.crop((x1, y1, x2, y2))
+            b = b.crop((x1, y1, x2, y2))
+        if a.size != b.size:
+            b = b.resize(a.size)
+        av = np.asarray(a, dtype=np.float64)
+        bv = np.asarray(b, dtype=np.float64)
+        return float(1.0 - (np.abs(av - bv).mean() / 255.0))
+
+    def differs_from_frame(self, other: "Frame", rect: Sequence[int] | None = None,
+                           *, threshold: float = 0.15) -> float:
+        """`differs_from` between TWO CAPTURES - the fraction of pixels that moved.
+
+        The path form reads a PNG from disk; this one takes the frame a caller already holds, which
+        is what a page-to-page comparison between two screenshots needs.
+        """
+        from PIL import Image
+        import io
+        import numpy as np
+
+        a = self.image.convert("L")
+        b = Image.open(io.BytesIO(other.png)).convert("L")
+        if rect is not None:
+            x1, y1, x2, y2 = rect
+            a = a.crop((x1, y1, x2, y2))
+            b = b.crop((x1, y1, x2, y2))
+        if a.size != b.size:
+            b = b.resize(a.size)
+        av = np.asarray(a, dtype=np.float64)
+        bv = np.asarray(b, dtype=np.float64)
+        return float((np.abs(av - bv) > threshold * 255.0).mean())
+
+    def differs_from(self, reference: str, rect: Sequence[int] | None = None,
+                     *, threshold: float = 0.15) -> float:
+        """The FRACTION OF PIXELS that differ from a reference by MORE THAN `threshold*255`.
+
+        WHY THE MEAN IS NOT ENOUGH ON AN INSTALLER. Every page of ubuntu's wizard is the same purple
+        desktop with a white dialog in the middle, so the MEAN difference between two pages is small
+        (.02-0.05) and a mean-matching test cannot tell them apart. MEASURED from a successful run's
+        recording, over the window rectangle: two DIFFERENT pages differ in at least 3.2% of pixels
+        by more than 15%, and the SAME page differs in 0.%. That is a gap a threshold sits in
+        comfortably, and it is a statement about the picture rather than about a word on it.
+
+        `similar_to` answers "how alike on average"; this answers "how much of it is somewhere else",
+        which is the question a page identity asks.
+        """
+        from PIL import Image
+        import numpy as np
+
+        a = self.image.convert("L")
+        b = Image.open(reference).convert("L")
+        if rect is not None:
+            x1, y1, x2, y2 = rect
+            a = a.crop((x1, y1, x2, y2))
+            b = b.crop((x1, y1, x2, y2))
+        if a.size != b.size:
+            b = b.resize(a.size)
+        av = np.asarray(a, dtype=np.float64)
+        bv = np.asarray(b, dtype=np.float64)
+        return float((np.abs(av - bv) > threshold * 255.0).mean())
+
     def similar_to(self, reference: str, rect: Sequence[int] | None = None,
                    threshold: float = 0.95, max_diff: float | None = None) -> float:
         """How much this frame looks like a reference PNG: 1.0 is identical, 0 is maximally different.

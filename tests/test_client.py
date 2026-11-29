@@ -34,6 +34,37 @@ def vm(daemon):
     return EasyVM(daemon.url, timeout=5)
 
 
+def _frame(pixel_at):
+    """A Frame whose pixels are whatever `pixel_at(x, y)` returns - built here, no daemon."""
+    import io
+    from PIL import Image
+    from easyvm import Frame
+    img = Image.new("L", (200, 120))
+    for y in range(120):
+        for x in range(200):
+            img.putpixel((x, y), pixel_at(x, y))
+    b = io.BytesIO()
+    img.save(b, "PNG")
+    return Frame(png=b.getvalue(), width=200, height=120)
+
+
+def test_a_page_difference_is_a_fraction_of_pixels_not_a_mean():
+    """`differs_from` answers "how much of the picture is somewhere else".
+
+    MEASURED against a real installer: every page is the same purple desktop around a white dialog,
+    so the MEAN difference between two pages is small and cannot tell them apart; the FRACTION of
+    pixels that moved by more than 15% is 0.000 for the same page and 0.024 or more for a different
+    one. This pins both halves.
+    """
+    base = _frame(lambda x, y: 40 if x < 100 else 220)
+    same = _frame(lambda x, y: 40 if x < 100 else 220)
+    # A REGION OF THE PICTURE MOVED: 50x60 of a 200x120 frame is exactly 12.5% of its pixels.
+    moved = _frame(lambda x, y: (40 if x < 100 else 220) if not (100 <= x < 150 and y < 60) else 60)
+    assert base.differs_from_frame(same, threshold=0.15) == 0.0
+    frac = base.differs_from_frame(moved, threshold=0.15)
+    assert abs(frac - 0.125) < 0.01, "50x60 of 200x120 moved but the fraction was %r" % frac
+
+
 def test_launch_sends_the_flat_argv(vm, daemon):
     vm.launch(disk="/work/disk.qcow2", args=["-m", "4096", "-smp", "4"], overlay=False)
     call = daemon.calls[-1]
