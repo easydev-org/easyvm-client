@@ -112,6 +112,22 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
         traceback.print_exc()
         code = 1
     finally:
+        # A FAILED RUN LEAVES ITS OWN SCREEN, AT THE RESOLUTION THE SCRIPT COMPARES.
+        #
+        # MEASURED: the recording is 1280x800 and the frames a walkthrough compares are 1920x1080, so
+        # a reference picture cut from the mp4 is a picture at the WRONG SIZE - an encryption page
+        # that looked identical to its reference differed by 0.12. This is the only place that can
+        # write the real frame without every walkthrough doing it: the runner knows the work
+        # directory, and it is here on ANY exit, including a StepTimeout.
+        if code != 0 and recording:
+            try:
+                frame = await vm.screenshot()
+                target = pathlib.Path(work) / "screen-at-failure.png"
+                target.write_bytes(frame.png)
+                warn("the screen at failure: %s (%dx%d, %d bytes)"
+                     % (target.name, frame.width, frame.height, len(frame.png)))
+            except Exception as e:  # noqa: BLE001 - a screenshot must never hide the real error
+                warn("could not take the screen at failure: %s" % e)
         # IN THIS ORDER, AND IN THIS ORDER ONLY. The recording is stopped FIRST so the shutdown the
         # script asked for is in the video; then the machine goes, which releases /dev/kvm for the
         # next leg. Each is attempted even if the one before it failed - a failed encode must not

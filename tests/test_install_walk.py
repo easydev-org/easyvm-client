@@ -40,7 +40,9 @@ from easyvm.asyncvm import AsyncEasyVM          # noqa: E402
 # THE INSTALL FILE LIVES IN THE OTHER CHECKOUT. `EASYVM_SD_LINUX` overrides it, so the same test can
 # run beside `easyvm-client` (here) and inside a CI checkout (where both repos are siblings).
 SD = pathlib.Path(os.environ.get("EASYVM_SD_LINUX", "/root/sd-linux"))
-PAGES = ("welcome", "type", "apps", "software", "disk", "account", "timezone",
+# THE RECORDING'S OWN ORDER: the language page is FIRST, and update is crossed with Next.
+PAGES = ("language", "accessibility", "keyboard", "internet", "update",
+         "welcome", "type", "apps", "software", "disk", "account", "timezone",
          "summary", "installing", "complete")
 
 
@@ -55,6 +57,9 @@ def _ref(name: str) -> bytes:
 # A DIFFERENT (REAL) PICTURE FOR EACH PAGE. The walk compares against these very files, so serving
 # them is how a fake can play "the page is showing" without a guest.
 PAGE_IMAGES = {name: _ref(name) for name in PAGES}
+# THE FIRST SCREENSHOT IS THE DESKTOP'S TOP BAR (the session painting before the window opens); the
+# walk waits for the LANGUAGE page, so its first frames are the panel and then the page. The fake
+# returns the panel once, then the language picture - which is what a real boot looks like.
 PANEL = (REF_DIR / "desktop.png").read_bytes()
 
 
@@ -167,7 +172,7 @@ def _workdir(td: pathlib.Path):
 async def _drive(inst, d, work):
     vm = AsyncEasyVM(d.url, timeout=5)
     try:
-        await asyncio.wait_for(inst.run(vm, work), timeout=90)
+        await asyncio.wait_for(inst.run(vm, work), timeout=300)
     finally:
         await vm.close()
 
@@ -191,11 +196,13 @@ def test_the_walk_waits_for_each_page_picture_and_clicks_once_per_page():
         # "install" click at the same point. The fake advances on every Next, so the count is what
         # proves the loop stops at each page rather than racing to the end.
         assert clicks.count((1355, 848)) >= 7, "expected a Next per page, got %r" % clicks.count((1355, 848))
-        # THE FIELDS: four cleared before typing.
+        # THE FIELDS: FIVE cleared before typing - the account page's five boxes, read off
+        # `page-account.png`: name, computer's name, username, password, confirm.
         keys = [c["key"] for c in d.calls if c.get("command") == "key"]
-        assert keys.count("ctrl+a") == 4, keys
-        assert keys.count("backspace") == 4, keys
+        assert keys.count("ctrl+a") == 5, keys
+        assert keys.count("backspace") == 5, keys
         typed = d.types()
+        # `vmuser` twice (name, username) and `admin1` twice (password, confirm).
         assert typed.count("vmuser") == 2, typed
         assert typed.count("admin1") == 2, typed
         # THE RECORDING STOPS BEFORE THE MACHINE.
@@ -213,14 +220,21 @@ def test_a_page_that_never_draws_stops_the_leg_instead_of_clicking_past_it():
 
     THIS IS THE NIXOS BUG AS A TEST. MEASURED on run 46223488951: the loop clicked eight times when
     the picture never changed and ended one page too far. Here the fake NEVER advances, so a walk
-    that trusts its clicks runs to the end; a walk that checks the picture stops at the first page.
+    that trusts its clicks races to the end; a walk that WAITS FOR THE PICTURE sits on the first page
+    and only the BUDGET ends it.
+
+    THE EXPECTED FAILURE IS `StepTimeout`, NOT A CLICK COUNT: the only stop in this file is a
+    budget expiring, so a frozen daemon costs one page's budget (`PAGE_BUDGET`, 3 minutes) and then
+    the runner stops the leg. That is why this test takes longer than the other one - it is waiting
+    out a real budget, which is the behaviour being proved.
     """
+    from easyvm.asyncvm import StepTimeout
     d = PageDaemon()
     d.frozen = True          # never advance, whatever is clicked
     inst = _load()
     try:
         with tempfile.TemporaryDirectory() as td:
-            with pytest.raises((SystemExit, asyncio.TimeoutError)):
+            with pytest.raises((StepTimeout, SystemExit, asyncio.TimeoutError)):
                 asyncio.run(_drive(inst, d, _workdir(pathlib.Path(td))))
     finally:
         d.stop()
