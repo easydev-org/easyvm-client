@@ -101,6 +101,47 @@ class Frame:
             img = img.crop((x1, y1, x2, y2))
         return pytesseract.image_to_string(img)
 
+    def locate(self, needle: str, rect: Sequence[int] | None = None,
+               *, min_confidence: float = 40.0) -> tuple[int, int] | None:
+        """WHERE A WORD ACTUALLY IS, or None - the centre of the first word containing `needle`.
+
+        READ THE REASON OFF ANDUINOS' PARTITIONS PAGE (run 46215901995). Its OCR is
+
+            Btrfs — recommended   Erase every partition ... Enables shared-space subvolumes ...
+            ext4 — classic
+
+        and the walk clicks `(960, 545)` for `ext4`. That point is not on the `ext4 — classic` row:
+        the frame changes (the click lands on the page) and btrfs stays selected. THE WALK'S NUMBER WAS
+        MEASURED ON AN OLDER LAYOUT and no run had ever proven the radio moved - which is why four
+        legs formatted btrfs and never wrote the disk.
+
+        A caller that has to click a NAMED row should ask the page where that row is, not where it was
+        when the walk was written. `pytesseract.image_to_data` is the same engine as `read_text`; it
+        just keeps the boxes.
+        """
+        import pytesseract
+        img = self.image
+        offset = (0, 0)
+        if rect is not None:
+            x1, y1, x2, y2 = rect
+            img = img.crop((x1, y1, x2, y2))
+            offset = (x1, y1)
+        data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+        low = needle.lower()
+        best = None
+        for i, word in enumerate(data.get("text") or []):
+            try:
+                conf = float(data["conf"][i])
+            except (TypeError, ValueError):
+                continue
+            if conf < min_confidence or low not in (word or "").lower():
+                continue
+            x = int(data["left"][i]) + int(data["width"][i]) // 2 + offset[0]
+            y = int(data["top"][i]) + int(data["height"][i]) // 2 + offset[1]
+            if best is None or x < best[0]:
+                best = (x, y)
+        return best
+
     def words(self, rect: Sequence[int] | None = None) -> set[str]:
         """Lower-case words, for `has_words`."""
         return set(self.read_text(rect).lower().split())
