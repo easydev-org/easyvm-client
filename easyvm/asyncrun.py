@@ -77,6 +77,7 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
     started = time.monotonic()
     code = 0
     recording = False
+    failed_step = ""
     try:
         await _wait_for_daemon(vm)
         mod = _load(script)
@@ -95,6 +96,7 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
         # THE MESSAGE IS THE WHOLE POINT: which step, how long, and what it last saw.
         error(str(e))
         code = 1
+        failed_step = getattr(e, "step", "") or ""
     except SystemExit as e:
         # `SystemExit` CARRIES EITHER A CODE OR A MESSAGE, and `int()` on a message raises. A script
         # that raised `SystemExit("...")` - which is how this runner refuses a synchronous `run()`,
@@ -122,7 +124,13 @@ async def _run(script: pathlib.Path, work: pathlib.Path, daemon: str,
         if code != 0 and recording:
             try:
                 frame = await vm.screenshot()
-                target = pathlib.Path(work) / "screen-at-failure.png"
+                # THE FILE NAME SAYS WHICH PAGE IT IS: a leg that failed waiting for `encryption`
+                # leaves `screen-at-failure--encryption.png`, and that frame IS the encryption page -
+                # so it can be used as the reference without cutting anything out of a recording.
+                safe = "".join(c if (c.isalnum() or c in "._-") else "-"
+                               for c in failed_step)[:60]
+                target = pathlib.Path(work) / (
+                    "screen-at-failure--%s.png" % safe if safe else "screen-at-failure.png")
                 target.write_bytes(frame.png)
                 warn("the screen at failure: %s (%dx%d, %d bytes)"
                      % (target.name, frame.width, frame.height, len(frame.png)))
