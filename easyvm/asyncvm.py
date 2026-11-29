@@ -304,7 +304,32 @@ class AsyncEasyVM:
 
     # ------------------------------------------------------------------ disk work, HERE
 
-    async def compress(self, src: str, dst: str, fmt: str = "qcow2") -> str:
+    @staticmethod
+    def allocated_bytes(path: str) -> int:
+        """HOW MUCH OF A SPARSE FILE IS ACTUALLY ON DISK - and it is NOT `os.path.getsize`.
+
+        = WHY THIS EXISTS, AND WHY IT IS NOT A ONE-LINER AT THE CALL SITE ================
+
+        THE DISKS ARE SPARSE RAW FILES, on purpose: a qcow2 on top of a guest's own copy-on-write
+        filesystem is TWO layers of CoW, and every write pays for both. `truncate -s 64G disk.raw`
+        makes a 64 GiB file that occupies nothing.
+
+        THAT MAKES `os.path.getsize` USELESS AS A PROGRESS OR FLOOR TEST. MEASURED here:
+
+            truncate -s 8G sparse.raw   -> stat 8192 MiB, du 0 MiB
+            write 100 MiB at offset 1G  -> stat 8192 MiB, du 100 MiB
+
+        A floor test against `st_size` would therefore pass on an EMPTY disk - which is exactly the
+        failure the floor exists to catch (a leg whose every click missed still leaves a file). The
+        allocated size is what moves while an install writes, and it is what a floor must read.
+
+        `st_blocks` is in 512-byte units and is what `du` reports; it is already an integer, so this
+        needs no subprocess and no `du` in the image.
+        """
+        st = os.stat(path)
+        return st.st_blocks * 512
+
+    async def compress(self, src: str, dst: str, fmt: str = "raw") -> str:
         """Compress a disk with qemu-img, HERE AND NOT IN THE DAEMON.
 
         IT RUNS IN A THREAD SO IT IS STILL CANCELLABLE AT ITS AWAIT POINT: `qemu-img convert` on a
@@ -317,8 +342,17 @@ class AsyncEasyVM:
             raise EasyVMError("no disk at %s to compress" % src)
 
         def convert() -> None:
-            r = subprocess.run(["qemu-img", "convert", "-f", fmt, "-O", fmt, "-c", src, dst],
-                               capture_output=True, text=True)
+            # NO `-c`, AND NO FORMAT CONVERSION: a sparse raw copy of a sparse raw disk.
+            #
+            # `-c` IS A QCOW2 FLAG and meaningless here; more importantly the WHOLE POINT of raw is
+            # that the guest's own filesystem is the only copy-on-write layer. Re-compressing into
+            # qcow2 here would put it back.
+            #
+            # `-S 4096` KEEPS THE HOLES HOLES. Without it `convert` writes every zero byte, and a
+            # 64 GiB disk whose guest used 4 GiB becomes a 64 GiB file - MEASURED: that is a 16x
+            # upload and a 16x pull for nothing.
+            r = subprocess.run(["qemu-img", "convert", "-f", fmt, "-O", fmt, "-S", "4096",
+                                src, dst], capture_output=True, text=True)
             if r.returncode != 0:
                 raise EasyVMError("qemu-img convert: %s" % (r.stderr or r.stdout)[:400])
 
