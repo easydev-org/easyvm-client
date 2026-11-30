@@ -266,11 +266,46 @@ class AsyncEasyVM:
         return Frame(png=base64.b64decode(encoded),
                      width=int(scr.get("width") or 0), height=int(scr.get("height") or 0))
 
+    async def move(self, x: int, y: int) -> None:
+        """Put the pointer at (x, y) and press NOTHING - the only safe keep-awake.
+
+        = MEASURED, AND IT IS WHY THIS EXISTS ==========================================
+
+        A live-desktop wait on cachyos CLICKED the middle of the screen forty times, and the frame
+        the leg saved afterwards is FIREFOX with four tabs: the clicks had opened a browser, and
+        every later click went to it instead of the installer. A pointer that moves keeps a
+        session awake exactly as well and cannot activate anything, because no button is sent.
+        """
+        await self._post({"command": "move", "x": int(x), "y": int(y)})
+
     async def click(self, x: int, y: int) -> None:
         await self._post({"command": "click", "x": int(x), "y": int(y)})
 
     async def double(self, x: int, y: int) -> None:
         await self._post({"command": "double", "x": int(x), "y": int(y)})
+
+    async def drag(self, start, end) -> None:
+        """Press at `start`, walk the pointer to `end`, release - the gesture that MOVES A WINDOW.
+
+        = WHY THIS EXISTS, IN ONE MEASUREMENT ==========================================
+
+        A window whose size the installer chooses at runtime cannot be photographed usefully.
+        MEASURED on manjaro, three runs of one commit, the same page: the window sat at
+        y 191..889 every time and was 799 pixels wide on one run and 1025 on the next - and
+        the two wide frames were byte-identical outside the clock. MEASURED again on popos:
+        the card's width went 640 -> 851 -> 916 across four runs.
+
+        A FIXED RECTANGLE CANNOT DESCRIBE A WINDOW WHOSE SIZE IS CHOSEN AT RUNTIME. So the
+        window is put somewhere known first - `drag((title_x, title_y), (dest_x, dest_y))` -
+        and every picture and coordinate after that is measured against ONE geometry.
+
+        The daemon walks the pointer in eight steps while the button is held, because a window
+        manager decides "this is a drag" from a SEQUENCE of motion; one jump from press to
+        release is a click on the title bar.
+        """
+        x1, y1 = int(start[0]), int(start[1])
+        x2, y2 = int(end[0]), int(end[1])
+        await self._post({"command": "drag", "x": x1, "y": y1, "x2": x2, "y2": y2})
 
     async def key(self, key: str) -> None:
         await self._post({"command": "key", "key": key})
