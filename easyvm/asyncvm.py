@@ -350,7 +350,8 @@ class AsyncEasyVM:
         return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
 
     async def adb(self, command: str, *, serial: str = "", privileged: bool = False,
-                  timeout: float = 120.0) -> CommandResult:        """Run one shell command over Android Debug Bridge, and return its output and status.
+                  timeout: float = 120.0) -> CommandResult:
+        """Run one shell command over Android Debug Bridge, and return its output and status.
 
         = MEASURED need, AND WHY IT IS STATELESS ========================================
 
