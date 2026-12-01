@@ -19,7 +19,41 @@ permissions:
   packages: write
 
 jobs:
+  # = THE TESTS RUN HERE, NOT ON SOMEBODY'S LAPTOP ==========================================
+  #
+  # `tests/test_install_walk.py` drives the ubuntu walkthrough against a fake daemon, and it needs
+  # the REFERENCE PICTURES that live in the sd-linux repository - so both are checked out, side by
+  # side, exactly as the legs run them. A test that only ever runs when a person remembers to run
+  # it is a test that is wrong the first time nobody does: this session found three ways the fake
+  # had drifted from the walkthrough it drives (a Skip it did not know, an `encryption` page it did
+  # not have, a screenshot count that ended an install before the wait could see it start).
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: easydev-org/easyvm-linux
+          path: sd-linux
+
+      - name: install the client and its test dependencies
+        run: |
+          set -eu
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet -e .
+          python3 -m pip install --quiet pytest pillow numpy aiohttp
+
+      - name: the client's own tests
+        env:
+          EASYVM_SD_LINUX: ${{ github.workspace }}/sd-linux
+        run: |
+          set -eu
+          python3 -m pytest tests -q
+
   image:
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
