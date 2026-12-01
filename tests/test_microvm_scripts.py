@@ -31,8 +31,21 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 # them.
 _SD_LINUX = pathlib.Path(os.environ.get("EASYVM_SD_LINUX", "/root/sd-linux"))
 _SD_MICROVM = pathlib.Path(os.environ.get("EASYVM_SD_MICROVM", "/root/sd-microvm"))
-_HAS_SD_MICROVM = _SD_MICROVM.is_dir()
-_HAS_SD_LINUX = _SD_LINUX.is_dir()
+def _readable_dir(p: pathlib.Path) -> bool:
+    """True when `p` is a directory THIS PROCESS CAN LIST - `.is_dir()` is not enough.
+
+    MEASURED in CI: `/root` exists and `Path("/root/sd-microvm").is_dir()` raised
+    `PermissionError` at COLLECTION time, so the module failed to import before any test ran. A
+    directory that cannot be listed is not an input this process has.
+    """
+    try:
+        return p.is_dir() and any(p.iterdir())
+    except OSError:
+        return False
+
+
+_HAS_SD_MICROVM = _readable_dir(_SD_MICROVM)
+_HAS_SD_LINUX = _readable_dir(_SD_LINUX)
 
 pytestmark = pytest.mark.skipif(
     not (_HAS_SD_MICROVM and _HAS_SD_LINUX),
