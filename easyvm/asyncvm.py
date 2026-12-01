@@ -254,6 +254,67 @@ class AsyncEasyVM:
                                 "ssh": creds.as_json(), "timeout_sec": int(timeout)})
         return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
 
+    # ------------------------------------------------------------------ the machine itself
+
+    async def acpi(self, what: str) -> None:
+        """Send one ACPI event: `what` is "reset" or "power".
+
+        = WHY THIS IS A COMMAND AND NOT A KEY =============================================
+
+        MEASURED need: macOS 26's first boot does not proceed until the firmware sees an ACPI reset,
+        and an Android/ChromeOS guest is powered off the same way. Neither is a keystroke or a click:
+        `reset` is QMP `system_reset`, `power` is the ACPI power-button event. The engine had both
+        (`ResetMachine`, `PressPowerButton`) but only from the walkthrough language, which v0.0.5
+        removed - so a Python leg had no way to send either.
+
+        A NAME THAT IS NOT ONE OF THE TWO IS REFUSED BY THE DAEMON, because a guest that reset when
+        the caller meant `power` is a guest whose disk is half written.
+        """
+        if what not in ("reset", "power"):
+            raise ValueError("acpi(what) must be 'reset' or 'power', got %r" % (what,))
+        await self._post({"command": "acpi", "what": what})
+
+    async def facts(self) -> dict:
+        """The machine's own description: `os`, `disk`, `disk_name`, `video`, and the like.
+
+        = MEASURED need =================================================================
+
+        A caller that wants to check it booted the disk it published otherwise has to parse a log
+        line. The engine kept this behind `facts:` in the walkthrough language only; this is the
+        same map over the socket.
+        """
+        doc = await self._post({"command": "facts"})
+        return doc.get("facts") or {}
+
+    async def snapshot(self, path: str, timeout: float = 600.0) -> None:
+        """Write the running machine's state to `path` (a QMP snapshot).
+
+        A 12 GiB state file is a minute of work; the timeout is generous for the same reason the
+        engine's own step was.
+        """
+        await self._post({"command": "snapshot", "path": self.remote_path(path)})
+
+    async def adb(self, command: str, *, serial: str = "", privileged: bool = False,
+                  timeout: float = 120.0) -> CommandResult:
+        """Run one shell command over Android Debug Bridge, and return its output and status.
+
+        = MEASURED need, AND WHY IT IS STATELESS ========================================
+
+        The engine has spoken adb since `internal/adb` - `Dial`, `Run`, `Root` - but only from the
+        walkthrough language, so a Python leg could boot an Android guest and then not touch it.
+
+        It dials, runs and closes on every call, like `ssh`: a daemon that kept an adb session would
+        hold a socket to a guest that reboots during its own install, which is the state adb's
+        reconnect dance exists to avoid keeping.
+
+        `serial` defaults to the guest's own tap address (172.30.0.2:5555).
+        """
+        doc = await self._post({"command": "adb", "text": command,
+                                **({"serial": serial} if serial else {}),
+                                **({"privileged": True} if privileged else {}),
+                                "timeout_sec": int(timeout)})
+        return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
+
     # ------------------------------------------------------------------ the screen
 
     async def screenshot(self, path: str | None = None) -> Frame:
