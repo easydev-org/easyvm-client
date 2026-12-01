@@ -11,13 +11,32 @@ import asyncio
 import base64
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+# = THE GENERATED SCRIPTS LIVE IN OTHER REPOSITORIES, SO SKIP WHEN THEY ARE NOT CHECKED OUT ====
+#
+# These tests drive `sd-microvm`'s generated scripts, and some also read `sd-linux`'s. On a machine
+# with both checkouts they are a real test; in a CI job that only has THIS repository they are not
+# testable at all, and a `PermissionError` on `/root/sd-microvm` is not a failure of the client - it
+# is a missing input. Detection is by the directory existing, so a job that DOES check them out runs
+# them.
+_SD_LINUX = pathlib.Path(os.environ.get("EASYVM_SD_LINUX", "/root/sd-linux"))
+_SD_MICROVM = pathlib.Path(os.environ.get("EASYVM_SD_MICROVM", "/root/sd-microvm"))
+_HAS_SD_MICROVM = _SD_MICROVM.is_dir()
+_HAS_SD_LINUX = _SD_LINUX.is_dir()
+
+pytestmark = pytest.mark.skipif(
+    not (_HAS_SD_MICROVM and _HAS_SD_LINUX),
+    reason="needs the sd-microvm and sd-linux checkouts (EASYVM_SD_MICROVM / EASYVM_SD_LINUX)")
 
 from easyvm import Frame  # noqa: E402
 from easyvm.asyncvm import AsyncEasyVM  # noqa: E402
@@ -158,7 +177,7 @@ async def _drive_with_console(script, daemon, work, lines):
 
 
 def test_a_console_script_launches_waits_and_stops():
-    d = _drive(pathlib.Path("/root/sd-microvm/arch-microvm/steps/console.py"))
+    d = _drive(_SD_MICROVM / "arch-microvm/steps/console.py")
     launches = [c for c in d.calls if c.get("command") == "launch"]
     argv = launches[0]["args"]
     # THE ARGV IS THE WALK'S, WITH ITS PATHS MADE ABSOLUTE FOR THE DAEMON.
@@ -170,7 +189,7 @@ def test_a_console_script_launches_waits_and_stops():
 
 def test_a_desktop_script_asserts_on_the_screen():
     """A BLACK frame must fail a desktop's `not black` assertion - that is the assertion working."""
-    script = load(pathlib.Path("/root/sd-microvm/arch-gnome-microvm/steps/desktop.py"))
+    script = load(_SD_MICROVM / "arch-gnome-microvm/steps/desktop.py")
     d = GuestDaemon(["login", "GNOME Display Manager", "gdm-capture: socket=/run/user/0/w"])
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -191,7 +210,7 @@ def test_a_desktop_script_asserts_on_the_screen():
 
 def test_every_generated_script_is_a_leg():
     """No file promises a boot it does not launch."""
-    for f in sorted(pathlib.Path("/root/sd-microvm").glob("*/steps/*.py")):
+    for f in sorted(_SD_MICROVM.glob("*/steps/*.py")):
         # `reading-example.py` IS NOT A LEG, BY ITS OWN DESIGN: it demonstrates a `read:`/`check:`
         # against a frame from a previous step, with no boot, no disk and no guest. Its header says
         # so, and a script that booted a machine to demonstrate two lines of API would be a machine
@@ -222,8 +241,8 @@ def test_every_generated_argv_carries_its_machine():
     """
     import importlib.util
     checked = 0
-    paths = list(pathlib.Path("/root/sd-microvm").glob("prepare/*/walkthrough.py"))
-    paths += list(pathlib.Path("/root/sd-linux").glob("*/steps/*.py"))
+    paths = list(_SD_MICROVM.glob("prepare/*/walkthrough.py"))
+    paths += list(_SD_LINUX.glob("*/steps/*.py"))
     for f in sorted(paths):
         if f.name in ("prepare.py", "reading-example.py", "install.py"):
             continue
@@ -266,7 +285,7 @@ def test_a_pci_video_device_has_a_pci_bus():
     import importlib.util
     import re
     checked = 0
-    for base in ("/root/sd-microvm", "/root/sd-linux"):
+    for base in (str(_SD_MICROVM), str(_SD_LINUX)):
         for f in sorted(pathlib.Path(base).rglob("*.py")):
             text = f.read_text()
             m = re.search(r"^MACHINE = '([^']+)'", text, re.M)
