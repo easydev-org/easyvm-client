@@ -191,6 +191,23 @@ class Registry:
                           "org.opencontainers.image.title", "")).endswith(".zst"))
 
         got = self._pull_blob(layer, dest, attempts=attempts)
+        if not compressed:
+            # = THE BYTES THEMSELVES ARE THE LAST WORD ==============================
+            #
+            # MEASURED in CI (anduinos/cachyos/manjaro, run at 93cca19): `pull` reported
+            # `disk.raw complete (2.7 GiB)` and NO unpack, and the file's first four bytes were
+            # `28 b5 2f fd` - zstd's magic. The SAME tag and the SAME client image unpack to
+            # 137438953472 bytes in the sandbox pod, so the manifest this job received did not
+            # carry the `+zstd` marker even though the tag does.
+            #
+            # A MANIFEST IS AN OPINION; THE MAGIC NUMBER IS A FACT. Four bytes decide it, and a
+            # caller that asked for a disk must never be handed a compressed stream because a
+            # metadata field was absent.
+            with open(got, "rb") as f:
+                magic = f.read(4)
+            if magic == b"\x28\xb5\x2f\xfd":
+                say("%s is a zstd stream by its magic; unpacking it" % got.name)
+                compressed = True
         if compressed:
             got = _unzstd(got, dest)
         return _verified(got, verify)
