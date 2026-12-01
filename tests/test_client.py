@@ -154,3 +154,48 @@ def test_type_sends_the_measured_gap(vm, daemon):
     assert daemon.calls[-1]["gap_ms"] == 200
     vm.type("admin1", gap_ms=50)
     assert daemon.calls[-1]["gap_ms"] == 50
+
+
+# = THE SHARE, WHICH IS HOW A GUEST THAT CANNOT BE CONFIGURED OFFLINE IS CONFIGURED ============
+#
+# This container has no CAP_SYS_ADMIN, so it cannot mount a disk, so BTRFS/ZFS/UFS cannot be
+# written from here at all. The guest can reach its own filesystem - so the script is PUT in the
+# share before the boot and FETCHED by the guest once it has a network.
+def test_put_share_sends_the_script_bytes(vm, daemon):
+    script = "#!/bin/sh\nusermod -p x vmuser\n"
+    url = vm.put_share("seed.sh", script)
+    assert daemon.shared["seed.sh"] == script.encode()
+    assert url == "http://172.30.0.1:8080/shared/seed.sh"
+
+
+def test_put_share_answers_the_guest_facing_url_not_the_client_base(vm, daemon):
+    """THE HOST IN THE URL IS THE BRIDGE, NOT `self.base`. A guest cannot resolve `127.0.0.1`,
+    and a URL built from the client's own address would make every `curl` in the guest fail with a
+    name-resolution error that reads like a broken network."""
+    url = vm.put_share("seed.sh", "true\n")
+    assert daemon.url not in url
+    assert url.startswith("http://172.30.0.1:8080/shared/")
+
+
+def test_put_share_refuses_a_name_that_is_a_path(vm, daemon):
+    for bad in ("../escape", "a/b", "", ".."):
+        with pytest.raises(ValueError):
+            vm.put_share(bad, "true\n")
+    assert not daemon.shared
+
+
+def test_the_async_client_writes_the_same_share(daemon):
+    """The async client is the one the walkthroughs use, so it needs the same writer."""
+    import asyncio
+    from easyvm.asyncvm import AsyncEasyVM
+
+    async def go():
+        vm = AsyncEasyVM(daemon.url, timeout=5)
+        try:
+            return await vm.put_share("seed.sh", "echo hi\n")
+        finally:
+            await vm.close()
+
+    url = asyncio.run(go())
+    assert daemon.shared["seed.sh"] == b"echo hi\n"
+    assert url == "http://172.30.0.1:8080/shared/seed.sh"

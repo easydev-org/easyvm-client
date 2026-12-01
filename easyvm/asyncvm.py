@@ -222,6 +222,45 @@ class AsyncEasyVM:
     def remote_path(self, path: str) -> str:
         return self._paths.remote_path(path)
 
+    # ------------------------------------------------------------------ the share
+
+    def share_url(self, name: str = "") -> str:
+        """The URL a GUEST fetches a share file from — the bridge, not this client's own base."""
+        from . import BRIDGE_IP, BRIDGE_PORT
+        import urllib.parse
+        return "http://%s:%d/shared/%s" % (BRIDGE_IP, BRIDGE_PORT, urllib.parse.quote(name))
+
+    async def put_share(self, name: str, body: str | bytes) -> str:
+        """Write `body` into the daemon's share as `name`; return the URL the GUEST fetches it from.
+
+        THE POINT IS THE FILESYSTEMS THIS CONTAINER CANNOT MOUNT. `debugfs` gives EXT4 a write path
+        with no mount, and BTRFS/ZFS/UFS have none here because a mount needs CAP_SYS_ADMIN. The
+        guest CAN reach its own filesystem, and it has no network until it boots - so the script is
+        put in the share BEFORE the boot and fetched on arrival.
+        """
+        if not name or "/" in name or name in (".", ".."):
+            raise ValueError("put_share needs a plain file name, got %r" % (name,))
+        data = body.encode() if isinstance(body, str) else body
+        import urllib.parse
+        session = await self._session_or_open()
+        url = "%s/shared/%s" % (self.base, urllib.parse.quote(name))
+        try:
+            async with session.post(url, data=data,
+                                    headers={"Content-Type": "application/octet-stream"}) as r:
+                raw = await r.read()
+                status = r.status
+        except asyncio.TimeoutError:
+            raise EasyVMError("the daemon did not answer the share write of %r" % name) from None
+        except OSError as e:
+            raise EasyVMError("the daemon at %s is not answering: %s" % (self.base, e)) from e
+        try:
+            doc = json.loads(raw or b"{}")
+        except ValueError:
+            doc = {"ok": False, "error": "HTTP %d: %s" % (status, raw[:200].decode(errors="replace"))}
+        if not doc.get("ok"):
+            raise EasyVMError(doc.get("error") or "the daemon refused the share write of %r" % name)
+        return self.share_url(name)
+
     async def launch(self, disk: str, args: Sequence[str], overlay: bool = True,
                      timeout_sec: int = 900, ssh: "SSH | None" = None) -> dict[str, Any]:
         if not args:

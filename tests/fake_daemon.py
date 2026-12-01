@@ -26,6 +26,9 @@ class FakeDaemon:
                                       "qemu": {"running": False}}
         self.recording: dict[str, Any] = {}
         self.fail_next: str | None = None
+        # WHAT A `POST /shared/<name>` BODY WAS, keyed by name. A fake that discarded the body would
+        # let a client that POSTed an empty script pass a test that reads the bytes back.
+        self.shared: dict[str, bytes] = {}
         self._srv: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port = 0
@@ -65,7 +68,16 @@ class FakeDaemon:
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
-                req = json.loads(self.rfile.read(n) or b"{}")
+                raw = self.rfile.read(n)
+                # THE SHARE IS WRITTEN WITH A RAW BODY, NOT A JSON COMMAND, so it is answered
+                # before the command decoder ever sees it - the same order the daemon uses.
+                if self.path.startswith("/shared/"):
+                    name = self.path[len("/shared/"):]
+                    outer.shared[name] = raw
+                    self._json(200, {"ok": True, "name": name, "bytes": len(raw),
+                                     "url": "http://172.30.0.1:8080/shared/" + name})
+                    return
+                req = json.loads(raw or b"{}")
                 outer.calls.append(req)
                 self._json(200, outer.answer(req))
 

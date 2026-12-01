@@ -38,13 +38,25 @@ import os
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
-__all__ = ["EasyVM", "EasyVMError", "Frame", "CommandResult", "Recording", "SSH"]
+__all__ = ["EasyVM", "EasyVMError", "Frame", "CommandResult", "Recording", "SSH", "BRIDGE_IP"]
 
 __version__ = "0.1.0"
+
+# THE ADDRESS A GUEST REACHES THE DAEMON ON, AND IT IS NOT `self.base`.
+#
+# `self.base` is the daemon's address FROM HERE - `http://127.0.0.1:8080` in a container of its own,
+# `http://daemon:8080` in CI. The guest is behind a tap on a fixed bridge, and the daemon answers
+# there too (`internal/net.BridgeIP`, the same bridge the DHCP server hands out leases on). A URL
+# built from `self.base` would name a host the guest has never heard of, so a `curl` in the guest
+# would fail with a name-resolution error that reads like a broken network.
+BRIDGE_IP = "172.30.0.1"
+# The daemon's HTTP port, which the guest reaches on the bridge. It is the same listener as the API.
+BRIDGE_PORT = 8080
 
 
 class EasyVMError(RuntimeError):
@@ -459,6 +471,54 @@ class EasyVM:
                 return r.read()
         except urllib.error.URLError as e:
             raise EasyVMError("GET %s: %s" % (path, e)) from e
+
+    # ------------------------------------------------------------------ the share
+
+    def share_url(self, name: str = "") -> str:
+        """The URL a GUEST fetches a share file from - the bridge, not this client's own base.
+
+        = WHY THIS IS A METHOD AND NOT A CONSTANT ======================================
+
+        The daemon serves the share on the same listener as `/api/state`, so the PORT is whatever the
+        daemon chose, and a test that listens elsewhere needs the URL that matches. The HOST is the
+        guest-facing one: see `BRIDGE_IP`.
+        """
+        return "http://%s:%d/shared/%s" % (BRIDGE_IP, BRIDGE_PORT, urllib.parse.quote(name))
+
+    def put_share(self, name: str, body: str | bytes) -> str:
+        """Write `body` into the daemon's share as `name`, and return the URL a guest fetches it from.
+
+        = WHY THE SHARE HAS A WRITE SIDE AT ALL ========================================
+
+        Configuring a published disk from here needs the disk's own tools: `debugfs` and `mke2fs`
+        edit EXT4 without mounting it, and NOTHING here can edit BTRFS/ZFS/UFS, because this
+        container has no CAP_SYS_ADMIN and therefore cannot mount them. The GUEST can reach all of
+        them, though - it is booted from that filesystem - and the guest has no network until it
+        boots. So the script must already be waiting when it does:
+
+            vm.put_share("seed.sh", SCRIPT)                       # here, before the boot
+            vm.type("curl -fsSL %s | sudo -S bash" % vm.share_url("seed.sh"))
+
+        THE BODY IS SENT AS-IS, bytes or str utf-8. A caller that writes a shell script cares about
+        its bytes, not about a JSON round trip of them.
+        """
+        if not name or "/" in name or name in (".", ".."):
+            raise ValueError("put_share needs a plain file name, got %r" % (name,))
+        data = body.encode() if isinstance(body, str) else body
+        url = "%s/shared/%s" % (self.base, urllib.parse.quote(name))
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                doc = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raise EasyVMError("POST %s: %s %s" % (name, e.code,
+                                                  e.read()[:400].decode(errors="replace"))) from e
+        except urllib.error.URLError as e:
+            raise EasyVMError("the daemon at %s is not answering: %s" % (self.base, e.reason)) from e
+        if not doc.get("ok"):
+            raise EasyVMError(doc.get("error") or "the daemon refused the share write of %r" % name)
+        return self.share_url(name)
 
     # ------------------------------------------------------------------ the machine
 
