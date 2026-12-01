@@ -527,7 +527,8 @@ class AsyncEasyVM:
             await step.sleep(poll)
 
     async def wait_ssh(self, step: _Budget, poll: float = 5.0,
-                       ssh: "SSH | None" = None) -> None:
+                       ssh: "SSH | None" = None,
+                       no_route_grace: float | None = None) -> None:
         """Wait for sshd to answer - by ASKING IT, not by trusting a cached answer.
 
         = MEASURED: `ssh_ready` CAN BE `None` FOR THE WHOLE WAIT WHILE SSH WORKS =========
@@ -551,6 +552,21 @@ class AsyncEasyVM:
         costs exactly the budget and not one attempt's timeout on top.
         """
         creds = ssh or self.ssh_default or SSH()
+        # = A NETWORK THAT DOES NOT EXIST DOES NOT HEAL BY WAITING =====================
+        #
+        # MEASURED on ubuntu-ssh run 46618673134: every poll for ten minutes said
+        #
+        #     connect: no route to host
+        #
+        # and the step burned its WHOLE budget printing a sentence that could not change. That
+        # error means the tap is absent - a fact about the host, not about the guest's boot - and
+        # it is the opposite of `connection refused` (sshd is not up YET, often seconds later).
+        #
+        # So the loop tracks how long it has been seeing ONLY "no route to host" and stops after
+        # `no_route_grace` seconds with a sentence that says what is wrong, instead of waiting out
+        # a deadline meant for a slow sshd. `connection refused` / timeouts still get the budget.
+        no_route_since = None
+        grace = no_route_grace if no_route_grace is not None else max(60.0, poll * 6)
         while True:
             # 1) the daemon's own answer, if it has one - a cheap YES, never a NO
             try:
@@ -562,6 +578,7 @@ class AsyncEasyVM:
             except Exception as e:  # noqa: BLE001 - a state read that failed is not a verdict
                 note = "state read failed: %s" % e
             # 2) DIAL IT. This is the measurement that matters.
+            dial_err = ""
             try:
                 probe = await self.ssh("true", ssh=creds, timeout=15)
                 if probe.ok:
@@ -569,7 +586,24 @@ class AsyncEasyVM:
                     return
                 note += " dial status=%r" % probe.status
             except Exception as e:  # noqa: BLE001 - not up yet is the expected case here
-                note += " dial: %s" % str(e)[:80]
+                dial_err = str(e)
+                note += " dial: %s" % dial_err[:100]
+
+            # 3) `no route to host` IS A PERMANENT HOST-SIDE FACT. Stop once it has been the only
+            #    answer for `grace` seconds, and say so plainly.
+            if "no route to host" in dial_err:
+                import time as _time
+                if no_route_since is None:
+                    no_route_since = _time.monotonic()
+                elif _time.monotonic() - no_route_since >= grace:
+                    raise EasyVMError(
+                        "the guest has no network: every dial answered `no route to host` for %d s. "
+                        "That is the tap being absent, not a slow sshd, and waiting longer cannot "
+                        "change it. Check that the daemon created qemutap0 and that the guest got "
+                        "its interface up." % grace)
+            else:
+                no_route_since = None    # a different error: give it the budget
+
             step.note("waiting for sshd (%s)" % note)
             await step.sleep(poll)
 
