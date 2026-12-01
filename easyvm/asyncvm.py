@@ -526,18 +526,51 @@ class AsyncEasyVM:
             step.note("similarity %.3f < %.3f (%s)" % (score, threshold, reference))
             await step.sleep(poll)
 
-    async def wait_ssh(self, step: _Budget, poll: float = 5.0) -> None:
-        """Wait for sshd to answer, inside the step's budget - cancellable at every await.
+    async def wait_ssh(self, step: _Budget, poll: float = 5.0,
+                       ssh: "SSH | None" = None) -> None:
+        """Wait for sshd to answer - by ASKING IT, not by trusting a cached answer.
 
-        IT POLLS `state()`, which the daemon measures on its own ticker, so a slow guest costs a
-        poll and not a handshake. The whole loop is inside the caller's `budget`, so a daemon that
-        stops answering is the step's deadline rather than a listener that never returns.
+        = MEASURED: `ssh_ready` CAN BE `None` FOR THE WHOLE WAIT WHILE SSH WORKS =========
+
+        On ubuntu-ssh run 46614850764 the loop printed
+
+            ssh_ready=None status='running'      (every poll, for ten minutes)
+
+        and then gave up. `None` is the daemon's answer when ITS PROBE has not produced one - and a
+        probe that never runs (a daemon-side ticker that is not started for a `launch` machine, a
+        probe error, a stale build) says NOTHING about whether the guest is reachable. Waiting on it
+        conflates "the daemon has not measured" with "the guest is not up", and the second is the
+        only question this call exists to answer.
+
+        So the loop now DIALS. A real `ssh` attempt is what every later step needs anyway, so a
+        success here is the same fact those steps will rely on, measured by the same path. The
+        state's answer is still read and printed (it is useful in a log), but it can only ever let
+        the loop return EARLY - it can never hold it back.
+
+        Each attempt is short; the budget owns the deadline, so a guest that never comes up still
+        costs exactly the budget and not one attempt's timeout on top.
         """
+        creds = ssh or self.ssh_default or SSH()
         while True:
-            st = await self.state()
-            if st.get("ssh_ready"):
-                return
-            step.note("ssh_ready=%r status=%r" % (st.get("ssh_ready"), st.get("status")))
+            # 1) the daemon's own answer, if it has one - a cheap YES, never a NO
+            try:
+                st = await self.state()
+                if st.get("ssh_ready") is True:
+                    step.note("sshd answered (the daemon's probe)")
+                    return
+                note = "ssh_ready=%r status=%r" % (st.get("ssh_ready"), st.get("status"))
+            except Exception as e:  # noqa: BLE001 - a state read that failed is not a verdict
+                note = "state read failed: %s" % e
+            # 2) DIAL IT. This is the measurement that matters.
+            try:
+                probe = await self.ssh("true", ssh=creds, timeout=15)
+                if probe.ok:
+                    step.note("sshd answered (dialled: %s)" % note)
+                    return
+                note += " dial status=%r" % probe.status
+            except Exception as e:  # noqa: BLE001 - not up yet is the expected case here
+                note += " dial: %s" % str(e)[:80]
+            step.note("waiting for sshd (%s)" % note)
             await step.sleep(poll)
 
     async def wait_stopped(self, step: _Budget, poll: float = 3.0) -> None:
