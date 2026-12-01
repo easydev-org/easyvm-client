@@ -139,7 +139,17 @@ class Registry:
             title = (layer.get("annotations") or {}).get(
                 "org.opencontainers.image.title") or ("layer-%d" % i)
             step("%s: %d/%d" % (tag, i), title)
-            out.append(self._pull_blob(layer, dest_dir / title, attempts=attempts))
+            target = dest_dir / title
+            got = self._pull_blob(layer, target, attempts=attempts)
+            # THE SAME `+zstd` RULE AS `pull`: a compressed layer must be unpacked, and its name
+            # ends in `.zst`, so the unpacked file takes the name without it. See `pull`.
+            compressed = ("+zstd" in str(m.get("artifactType", ""))
+                          or "+zstd" in str(layer.get("mediaType", ""))
+                          or title.endswith(".zst"))
+            if compressed:
+                plain = dest_dir / title[:-len(".zst")]
+                got = _unzstd(got, plain)
+            out.append(got)
         return out
 
     def pull(self, tag: str, dest: str | pathlib.Path, *, attempts: int = 8,
@@ -157,7 +167,32 @@ class Registry:
             raise RuntimeError("%s:%s has %d files; use pull_all() or name one"
                                % (self.repository, tag, len(layers)))
         dest = pathlib.Path(dest)
-        got = self._pull_blob(layers[0], dest, attempts=attempts)
+        layer = layers[0]
+
+        # = A COMPRESSED DISK IS UNPACKED HERE, BECAUSE THE NAME DOES NOT SAY SO ===========
+        #
+        # MEASURED on ubuntu-smoke run 46593140918: `oci-push` compressed the disk with `zstd -3`
+        # and its layer is `title: linux-ubuntu.raw.zst`, `artifactType: ...qcow2+zstd`, size
+        # 4.9 GiB - the COMPRESSED size. `assets: {"disk.raw": "linux-ubuntu"}` asked for the file
+        # under the name `disk.raw`, and this method wrote the 4.9 GiB of zstd BYTES to that name.
+        # The firmware then printed
+        #
+        #     BdsDxe: failed to load Boot0002 "UEFI Misc Device" ... : Not Found
+        #
+        # because it was handed a zstd stream where a disk should be - and the download log said
+        # `4.9 GiB` the whole way, which is exactly the compressed size, so nothing looked wrong.
+        #
+        # THE FLAG IS `+zstd` ON THE MANIFEST OR THE LAYER, the same signal the shell `oci-pull`
+        # reads. Both are checked: a publisher may set either, and the shell tool has always read
+        # it from the manifest text.
+        compressed = ("+zstd" in str(m.get("artifactType", ""))
+                      or "+zstd" in str(layer.get("mediaType", ""))
+                      or str((layer.get("annotations") or {}).get(
+                          "org.opencontainers.image.title", "")).endswith(".zst"))
+
+        got = self._pull_blob(layer, dest, attempts=attempts)
+        if compressed:
+            got = _unzstd(got, dest)
         return _verified(got, verify)
 
     def _pull_blob(self, layer: dict, dest: pathlib.Path, *, attempts: int) -> pathlib.Path:
@@ -356,6 +391,33 @@ class Registry:
                                % (tag, e.code, e.read()[:300].decode(errors="replace"))) from e
         step("%s published" % tag, "%d file(s), %s" % (len(layers), digest))
         return digest
+
+
+def _unzstd(blob: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
+    """Decompress a `+zstd` blob into `dest`, keeping the sparseness a disk needs.
+
+    `--sparse` IS NOT AN OPTIMISATION HERE, IT IS THE DIFFERENCE BETWEEN 5 GiB AND 128 GiB of
+    allocated blocks: a raw disk is mostly zeros, and a plain `zstd -d` writes every one of them.
+    """
+    import shutil
+    import subprocess
+    zstd = shutil.which("zstd")
+    if zstd is None:
+        raise RuntimeError("%s is zstd-compressed and `zstd` is not installed to unpack it. The "
+                           "downloaded bytes are a compressed stream, NOT a disk: booting them is "
+                           "the `BdsDxe: ... Not Found` failure this check exists to prevent"
+                           % blob.name)
+    tmp = dest.with_suffix(dest.suffix + ".unzstd")
+    say("unpacking %s -> %s (zstd -d --sparse)" % (blob.name, dest.name))
+    proc = subprocess.run([zstd, "-d", "-q", "-f", "--sparse", str(blob), "-o", str(tmp)])
+    if proc.returncode != 0:
+        raise RuntimeError("zstd could not unpack %s (exit %d)" % (blob.name, proc.returncode))
+    # THE COMPRESSED BLOB IS REMOVED: the caller asked for `dest`, and a 4.9 GiB stream named after
+    # the disk is the file that gets booted by mistake.
+    if blob != dest:
+        blob.unlink(missing_ok=True)
+    tmp.replace(dest)
+    return dest
 
 
 def _verified(path: pathlib.Path, sha256: str | None) -> pathlib.Path:
