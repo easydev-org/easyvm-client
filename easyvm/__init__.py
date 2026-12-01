@@ -69,6 +69,37 @@ class SSH:
         return {"user": self.user, "password": self.password, "port": self.port}
 
 
+# = DECODING IS THE COST, NOT THE COMPARISON ==========================================
+#
+# MEASURED: `differs_from` took 0.114 s per call and almost all of it was DECODE. `Frame.image`
+# re-opened the frame's own PNG on every access, and the reference PNG was opened from disk on
+# every call. A page wait compares once per poll, so even a live run pays this - but a tool that
+# re-scans an 1800-frame recording compares 1800 x pages times, which was 50 minutes of PNG
+# decoding for arithmetic that takes milliseconds.
+#
+# Both are cached. A reference picture does not change during a run, so the key includes mtime and
+# size: an edited file is still re-read. A Frame's png never changes, so its decoded image is
+# cached on the instance.
+_REF_CACHE: dict = {}
+
+
+def _decode_cached(path: str, mode: str = "L"):
+    """A decoded PIL image for `path`, reused until the file's mtime or size changes."""
+    import os as _os
+    from PIL import Image
+    try:
+        st = _os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size, mode)
+    except OSError:
+        return Image.open(path).convert(mode)
+    hit = _REF_CACHE.get(key)
+    if hit is None:
+        hit = Image.open(path).convert(mode)
+        hit.load()
+        _REF_CACHE[key] = hit
+    return hit
+
+
 @dataclass
 class Frame:
     """One captured screen. `image` is a PIL.Image when Pillow is installed."""
@@ -80,7 +111,12 @@ class Frame:
     @property
     def image(self):
         from PIL import Image  # imported here so the client works without Pillow
-        return Image.open(io.BytesIO(self.png))
+        img = getattr(self, "_image_cache", None)
+        if img is None:
+            img = Image.open(io.BytesIO(self.png))
+            img.load()
+            self._image_cache = img
+        return img
 
     def save(self, path: str) -> str:
         with open(path, "wb") as f:
@@ -266,7 +302,7 @@ class Frame:
         import numpy as np
 
         a = self.image.convert("L")
-        b = Image.open(reference).convert("L")
+        b = _decode_cached(reference, "L")
         if rect is not None:
             x1, y1, x2, y2 = rect
             a = a.crop((x1, y1, x2, y2))
