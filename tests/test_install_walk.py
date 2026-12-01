@@ -41,9 +41,14 @@ from easyvm.asyncvm import AsyncEasyVM          # noqa: E402
 # run beside `easyvm-client` (here) and inside a CI checkout (where both repos are siblings).
 SD = pathlib.Path(os.environ.get("EASYVM_SD_LINUX", "/root/sd-linux"))
 # THE RECORDING'S OWN ORDER: the language page is FIRST, and update is crossed with Next.
+# THE ORDER THE WALKTHROUGH TAKES, INCLUDING THE PAGES ADDED SINCE THIS FAKE WAS WRITTEN.
+#
+# `encryption` sits between `disk` and `account` in ubuntu/steps/install.py (its comment there says
+# its absence cost two runs), and the fake did not have it - so a walkthrough that correctly waited
+# for encryption stalled against a daemon that answered `account` next.
 PAGES = ("language", "accessibility", "keyboard", "internet", "update",
-         "welcome", "type", "apps", "software", "disk", "account", "timezone",
-         "summary", "installing", "complete")
+         "welcome", "type", "apps", "software", "disk", "encryption", "account",
+         "timezone", "summary", "installing", "complete")
 
 
 REF_DIR = SD / "ubuntu/steps/reference"
@@ -87,9 +92,16 @@ class PageDaemon:
                 req = json.loads(self.rfile.read(n) or b"{}")
                 outer.calls.append(req)
                 cmd = req.get("command")
+                # NEXT ADVANCES; SO DOES THE `update` PAGE'S OWN `Skip`.
+                #
+                # The `Update available` page has no `Next` - `Back` and `Skip` are its whole
+                # button row - so its forward control is SKIP, seven pixels from where NEXT sits
+                # on every other page. A walkthrough that leaves that page by Skip is CORRECT, and
+                # a fake that only knows Next would stall it on a page the real installer advances.
+                _advances = (1355, 848), (1357, 854)
                 if (not getattr(outer, "frozen", False) and cmd == "click"
-                        and (req.get("x"), req.get("y")) == (1355, 848)):
-                    # NEXT: advance to the next page's picture, up to the last one.
+                        and (req.get("x"), req.get("y")) in _advances):
+                    # Advance to the next page's picture, up to the last one.
                     outer.past_desktop = True
                     outer.page_index = min(outer.page_index + 1, len(PAGES) - 1)
                     # THE INSTALL PAGE FINISHES ITSELF: note WHEN it was entered, so a few
@@ -125,10 +137,16 @@ class PageDaemon:
         # THE INSTALL FINISHES ON ITS OWN: once `installing` has been seen for a moment, the fake
         # shows `complete`. It is not a click that ends an install, so it is not a click here either.
         if PAGES[self.page_index] == "installing":
-            # THE FIRST FEW SCREENSHOTS ARE THE PROGRESS PAGE; after that it is done. Counted here,
-            # where the picture is actually chosen, so the count cannot be off by a request.
+            # THE PROGRESS PAGE IS SHOWN, THEN THE INSTALL FINISHES ON ITS OWN.
+            #
+            # MEASURED why this counts the way it does: the walkthrough WAITS for the installing
+            # PICTURE first (`14 - the install begins`), and only then watches for `complete`. So
+            # the fake must answer `installing` at least until that wait has matched, or the wait
+            # compares `page-installing.png` against a `complete` frame and reads 0.0984 for its
+            # whole budget. Four screenshots is enough for the wait to match twice and still reach
+            # the finished dialog.
             self.installing_shown += 1
-            if self.installing_shown > 3:
+            if self.installing_shown > 4:
                 return PAGE_IMAGES["complete"]
         return PAGE_IMAGES[PAGES[self.page_index]]
 
@@ -196,6 +214,21 @@ def test_the_walk_waits_for_each_page_picture_and_clicks_once_per_page():
         # "install" click at the same point. The fake advances on every Next, so the count is what
         # proves the loop stops at each page rather than racing to the end.
         assert clicks.count((1355, 848)) >= 7, "expected a Next per page, got %r" % clicks.count((1355, 848))
+        # = THE `update` PAGE IS LEFT BY ITS `Skip`, AND ONLY ONCE ==========================
+        #
+        # MEASURED on ubuntu run 142387962086: `Skip` is (1357,854) and `Next` is (1355,848) - SEVEN
+        # PIXELS APART, because both are this dialog's bottom-right button. A walk that pressed Skip
+        # and then fell through to the loop's Next pressed WELCOME's Next on the way through, and
+        # the leg never saw welcome:
+        #
+        #     at page 'update' (0.0000) -> Skip
+        #     === 6 - welcome           -> the screen was already `type`
+        #     waiting for 'welcome' (0.0783) for ninety seconds, then FAILED
+        #
+        # So this walkthrough must press Skip exactly once, and the NEXT count must be one per
+        # page-that-has-a-Next - welcome included.
+        assert clicks.count((1357, 854)) == 1, (
+            "the update page must be left by exactly one `Skip`, got %r" % clicks.count((1357, 854)))
         # THE FIELDS: FIVE cleared before typing - the account page's five boxes, read off
         # `page-account.png`: name, computer's name, username, password, confirm.
         keys = [c["key"] for c in d.calls if c.get("command") == "key"]
