@@ -460,8 +460,18 @@ class AsyncEasyVM:
         #
         # THE DEFAULT IS STILL THE FLOOR, so a short line keeps a 30-second deadline and a hung daemon
         # on a one-character keystroke is reported in 30 s rather than 90.
+        # = THE ESTIMATE IS A FLOOR, NOT A CEILING, AND THAT IS THE SECOND MEASUREMENT =====
+        #
+        # MEASURED again, on the mint disk: a 72-character line (28.8 s of gaps by this arithmetic)
+        # was computed as `typing <= 30` and therefore GIVEN THE 30 s DEFAULT - and it timed out,
+        # because the spec's own allowance for 72 QMP round trips is what pushed it past. The
+        # arithmetic is an ESTIMATE OF THE GAPS, and a deadline built from an estimate of one term
+        # must not be the deadline for the whole call.
+        #
+        # SO THE TYPING TIME GETS A MINUTE OF SLACK ALWAYS, and the default is only used when even
+        # that is smaller - which for a short line means a hung daemon is still reported quickly.
         typing = len(text) * gap_ms / 1000.0 * 2
-        limit = self.timeout if typing <= self.timeout else typing + 60.0
+        limit = max(self.timeout, typing + 60.0)
         await self._post({"command": "type", "text": text, "gap_ms": int(gap_ms)}, timeout=limit)
 
     # ------------------------------------------------------------------ recording

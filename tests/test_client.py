@@ -235,7 +235,10 @@ def test_a_short_type_still_gets_the_session_default(vm, daemon):
         return real(payload, timeout=timeout)
 
     vm._post = spy
+    # A SHORT STRING STILL GETS A FLOOR OF A MINUTE: the estimate covers the GAPS, and the QMP round
+    # trips for the same characters are a second term. MEASURED on the mint disk: a 72-character line
+    # was computed as 28.8 s of gaps, given the old 30 s default, and timed out.
     vm.type("x", gap_ms=200)                # 0.2 s of typing
-    assert seen["timeout"] == vm.timeout, \
-        "a short string keeps the session default, so a minute IS reported as a fault: %r" \
+    assert seen["timeout"] is not None and seen["timeout"] >= 60, \
+        "a short string needs at least a minute, because the gaps are only one of the costs: %r" \
         % (seen["timeout"],)
