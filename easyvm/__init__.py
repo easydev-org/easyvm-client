@@ -672,6 +672,12 @@ class EasyVM:
                           "timeout_sec": int(timeout)}, timeout=timeout + 30)
         return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
 
+    def qga(self, command: str, timeout: float = 120.0) -> CommandResult:
+        doc = self._post({"command": "qga", "text": command}, timeout=timeout + 30)
+        return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
+
+    # ------------------------------------------------------------------ the recording
+
     def start_recording(self, path: str, fps: int = 1) -> None:
         """Begin recording. The DAEMON samples and encodes; this only says where.
 
