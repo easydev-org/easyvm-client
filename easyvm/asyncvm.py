@@ -427,7 +427,42 @@ class AsyncEasyVM:
         await self._post({"command": "key", "key": key})
 
     async def type(self, text: str, gap_ms: int = 200) -> None:
-        await self._post({"command": "type", "text": text, "gap_ms": int(gap_ms)})
+        """Type text. `gap_ms` is the per-character pause, and it decides this call's deadline.
+
+        = THE REQUEST'S DEADLINE IS THE TYPING TIME, NOT THE SESSION'S 30 SECONDS ======
+
+        MEASURED (ubuntu-ssh run 46648466235): a 120-character command was typed at 200 ms per
+        character - 24 seconds of keystrokes - and the daemon answered
+
+            easyvm.EasyVMError: the daemon did not answer 'type' in 30s
+
+        The 30 s is the session's DEFAULT per-request timeout, and it is wrong for this call for a
+        reason that is arithmetic rather than load: `type` takes `len(text) * gap_ms` by definition,
+        so a long line is slow on a healthy machine. Capping it at 30 s makes 150 characters the
+        longest command a caller can type, and the failure names the daemon instead of the length.
+
+        SO THE DEADLINE IS DERIVED FROM THE TEXT: the typing time plus a minute for the keystroke
+        queue to drain and the reply to come back. A SHORT STRING KEEPS THE OLD 30 s, because a short
+        string that takes a minute IS a fault worth failing on.
+        """
+        # = THE COST IS TWO QMP ROUND TRIPS PER CHARACTER, NOT ONE =================
+        #
+        # MEASURED in the daemon (`Driver.sendStrokes`): each character is a key-down, THEN the
+        # per-character gap, THEN a SECOND key-up on its own request. The second release is what stops
+        # the guest's kernel autores repeating a key whose up-event it dropped - measured on a real
+        # zorin disk, where three `minus` strokes rendered twelve dashes - so it cannot be removed to
+        # make typing faster.
+        #
+        # THE CONSEQUENCE FOR THIS DEADLINE IS ARITHMETIC: a 120-character command at 200 ms is at
+        # LEAST 24 seconds of gaps plus 240 QMP round trips, and the measured run (46648466235)
+        # answered `the daemon did not answer 'type' in 30s`. Counting the round trips as a second
+        # gap's worth is the honest estimate without a measurement of their cost.
+        #
+        # THE DEFAULT IS STILL THE FLOOR, so a short line keeps a 30-second deadline and a hung daemon
+        # on a one-character keystroke is reported in 30 s rather than 90.
+        typing = len(text) * gap_ms / 1000.0 * 2
+        limit = self.timeout if typing <= self.timeout else typing + 60.0
+        await self._post({"command": "type", "text": text, "gap_ms": int(gap_ms)}, timeout=limit)
 
     # ------------------------------------------------------------------ recording
 

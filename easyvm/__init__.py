@@ -622,8 +622,30 @@ class EasyVM:
         MEASURED over ten runs: at 20 ms the guest's keyboard path re-consumed or dropped
         events - `suddo`, `systeeemctl`, and a doubled `;` that turned into a shell syntax error
         which discarded the rest of the line. The number is a measurement, not a preference.
+
+        THE REQUEST'S DEADLINE IS THE TYPING TIME: `type` takes `len(text) * gap_ms` by definition, so
+        a 120-character command at 200 ms is 24 seconds before any load is counted. The session's
+        default is 30 s and was MEASURED to fail on exactly that (ubuntu-ssh run 46648466235). A short
+        string keeps the old default, because a short string that takes a minute IS a fault.
         """
-        self._post({"command": "type", "text": text, "gap_ms": int(gap_ms)})
+        # = THE COST IS TWO QMP ROUND TRIPS PER CHARACTER, NOT ONE =================
+        #
+        # MEASURED in the daemon (`Driver.sendStrokes`): each character is a key-down, THEN the
+        # per-character gap, THEN a SECOND key-up on its own request. The second release is what stops
+        # the guest's kernel autores repeating a key whose up-event it dropped - measured on a real
+        # zorin disk, where three `minus` strokes rendered twelve dashes - so it cannot be removed to
+        # make typing faster.
+        #
+        # THE CONSEQUENCE FOR THIS DEADLINE IS ARITHMETIC: a 120-character command at 200 ms is at
+        # LEAST 24 seconds of gaps plus 240 QMP round trips, and the measured run (46648466235)
+        # answered `the daemon did not answer 'type' in 30s`. Counting the round trips as a second
+        # gap's worth is the honest estimate without a measurement of their cost.
+        #
+        # THE DEFAULT IS STILL THE FLOOR, so a short line keeps a 30-second deadline and a hung daemon
+        # on a one-character keystroke is reported in 30 s rather than 90.
+        typing = len(text) * gap_ms / 1000.0 * 2
+        limit = self.timeout if typing <= self.timeout else typing + 60.0
+        self._post({"command": "type", "text": text, "gap_ms": int(gap_ms)}, timeout=limit)
 
     # ------------------------------------------------------------------ inside the guest
 

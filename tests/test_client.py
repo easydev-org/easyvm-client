@@ -199,3 +199,43 @@ def test_the_async_client_writes_the_same_share(daemon):
     url = asyncio.run(go())
     assert daemon.shared["seed.sh"] == b"echo hi\n"
     assert url == "http://172.30.0.1:8080/shared/seed.sh"
+
+
+# = A LONG TYPED LINE MUST NOT FAIL ON THE SESSION'S 30-SECOND DEFAULT ==========================
+#
+# MEASURED (ubuntu-ssh run 46648466235): typing a 120-character command at 200 ms per character - 24
+# seconds of keystrokes - answered
+#
+#     easyvm.EasyVMError: the daemon did not answer 'type' in 30s
+#
+# `type` takes `len(text) * gap_ms` BY DEFINITION, so a long line is slow on a healthy machine and the
+# deadline has to be derived from the text rather than from the session's default.
+def test_type_gets_a_deadline_long_enough_for_the_text(vm, daemon):
+    seen = {}
+    real = vm._post
+
+    def spy(payload, timeout=None):
+        seen["timeout"] = timeout
+        return real(payload, timeout=timeout)
+
+    vm._post = spy
+    # 120 characters is 24 s of gaps PLUS 240 QMP round trips - MEASURED to exceed the 30 s default
+    # (run 46648466235). The deadline must be derived from the text, not from the session's default.
+    vm.type("x" * 120, gap_ms=200)
+    assert seen["timeout"] is not None and seen["timeout"] > 60, \
+        "a 120-character line must not be capped at the 30 s default: %r" % (seen["timeout"],)
+
+
+def test_a_short_type_still_gets_the_session_default(vm, daemon):
+    seen = {}
+    real = vm._post
+
+    def spy(payload, timeout=None):
+        seen["timeout"] = timeout
+        return real(payload, timeout=timeout)
+
+    vm._post = spy
+    vm.type("x", gap_ms=200)                # 0.2 s of typing
+    assert seen["timeout"] == vm.timeout, \
+        "a short string keeps the session default, so a minute IS reported as a fault: %r" \
+        % (seen["timeout"],)
