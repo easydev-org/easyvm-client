@@ -333,22 +333,6 @@ class AsyncEasyVM:
         """
         await self._post({"command": "snapshot", "path": self.remote_path(path)})
 
-    async def qga(self, command: str, timeout: float = 120.0) -> CommandResult:
-        """Run one command through the QEMU GUEST AGENT, and return its output and status.
-
-        = WHY THIS IS NOT "IS THE UNIT RUNNING" =======================================
-
-        A unit that systemd reports as `active` is a unit whose process has not exited - it is not a
-        guest agent that QEMU can reach. The channel is a virtio serial port, and the honest test is to
-        SEND IT SOMETHING and read the answer back, which is what this does. QGA is the channel that
-        needs no network and no account, so it is also the one that works when sshd does not.
-
-        STATELESS, like `ssh` and `adb`: every call dials the channel, runs, and closes.
-        """
-        doc = await self._post({"command": "qga", "text": command,
-                                "timeout_sec": int(timeout)})
-        return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
-
     async def adb(self, command: str, *, serial: str = "", privileged: bool = False,
                   timeout: float = 120.0) -> CommandResult:
         """Run one shell command over Android Debug Bridge, and return its output and status.
