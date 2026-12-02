@@ -262,7 +262,18 @@ class AsyncEasyVM:
         return self.share_url(name)
 
     async def launch(self, disk: str, args: Sequence[str], overlay: bool = True,
-                     timeout_sec: int = 900, ssh: "SSH | None" = None) -> dict[str, Any]:
+                     timeout_sec: int = 900, ssh: "SSH | None" = None,
+                     os: str = "") -> dict[str, Any]:
+        """Boot `disk` with the whole qemu argv in `args`.
+
+        `os` IS THE GUEST FAMILY, AND IT CHANGES WHAT `qga exec` MEANS. The agent runs a program by
+        PATH plus an argv, so "run this shell line" is `sh -c` on Linux, macOS and the BSDs and
+        `cmd.exe /c` on Windows - and a daemon that assumed `sh` could not run anything at all in a
+        Windows guest. MEASURED: the Windows smoke sent every command into a guest with no `/bin/sh`
+        and got `not found` back, which read like an agent fault and was a wrapper fault.
+
+        Empty keeps the old behaviour (`sh -c`), which is what every Linux leg already relies on.
+        """
         if not args:
             raise ValueError("launch needs `args`: the qemu argument vector, flat")
         payload: dict[str, Any] = {
@@ -270,6 +281,8 @@ class AsyncEasyVM:
             "args": [self.remote_path(a) for a in args],
             "overlay": overlay, "timeout_sec": timeout_sec,
         }
+        if os:
+            payload["os"] = os
         if ssh is not None:
             payload["ssh"] = ssh.as_json()
         # THE REQUEST'S OWN WAIT IS `timeout_sec` PLUS ROOM FOR THE OVERLAY AND THE TAP. The daemon
