@@ -85,6 +85,18 @@ jobs:
           docker run --rm --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" -c \
             'tesseract --version | head -1; qemu-img --version | head -1'
 
+      - name: libguestfs must run its appliance, or the disk-config step cannot work
+        # `tools/disk-config.py` installs the boot oneshot with `virt-customize`, which is a micro-QEMU
+        # that must build and boot an appliance. If THAT does not work, every ssh leg fails at its
+        # disk-config step - so it is proven here, at build time, not discovered forty minutes into a
+        # leg. `--device /dev/kvm` is tried first (fast); on a runner without it, TCG still passes.
+        run: |
+          set -eu
+          docker run --rm --device /dev/kvm --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" -c \
+            'LIBGUESTFS_BACKEND=direct libguestfs-test-tool 2>&1 | tail -3' \
+            || docker run --rm --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" -c \
+            'LIBGUESTFS_BACKEND=direct libguestfs-test-tool 2>&1 | tail -3'
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

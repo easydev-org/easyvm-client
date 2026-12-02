@@ -57,6 +57,32 @@ RUN apt-get update \
       zstd \
  && rm -rf /var/lib/apt/lists/*
 
+# = libguestfs, FOR `virt-customize`, AND THE KERNEL IT BOOTS ITS APPLIANCE WITH ==========
+#
+# THE BOOT ONESHOT IS INSTALLED HERE, BEFORE THE DISK EVER BOOTS. `tools/disk-config.py` uses
+# `virt-customize` to mount the pulled disk in a tiny QEMU appliance and write ONE systemd/OpenRC
+# oneshot into it - in place, no rdump, no mkfs, ZERO expansion (MEASURED: 9.6 GiB in, 9.6 GiB out on
+# the real ubuntu disk). That oneshot then fetches the leg's bootstrap.sh and runs it as root AT BOOT,
+# which removes the console/tty/OCR/keystroke path from the configure stage entirely.
+#
+# `virt-customize` IS A MICRO-QEMU, SO IT NEEDS TWO THINGS THIS IMAGE DID NOT HAVE:
+#   * libguestfs-tools        virt-customize, virt-filesystems, virt-sparsify, guestfish;
+#   * a KERNEL for its appliance (supermin builds an initramfs around /boot/vmlinuz-*). WITHOUT
+#     a kernel supermin fails with "failed to find a suitable kernel" - MEASURED in the pod. This base
+#     is Debian (bookworm), so the SMALL kernel is `linux-image-cloud-amd64` (no firmware blobs, ~30 MB);
+#     `linux-image-amd64` drags the firmware set in for a kernel that only ever runs guestfsd.
+#   * btrfs-progs / xfsprogs so the appliance can mount EVERY filesystem the disks use, not only ext4.
+#
+# The appliance runs with /dev/kvm when the container is given it (stage-python passes --device
+# /dev/kvm) and falls back to TCG otherwise - either way the disk is edited IN PLACE.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libguestfs-tools \
+      linux-image-cloud-amd64 \
+      btrfs-progs \
+      xfsprogs \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /opt/easyvm-client
 COPY pyproject.toml ./
 COPY easyvm ./easyvm
