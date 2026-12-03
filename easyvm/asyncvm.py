@@ -362,6 +362,35 @@ class AsyncEasyVM:
                                 "timeout_sec": int(timeout)})
         return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
 
+    async def agent(self, path: str, *, body: Any = None, token: str = "",
+                    timeout: float = 120.0) -> CommandResult:
+        """Make ONE HTTP request to the `easyvm-agent` inside the guest, and return its answer.
+
+        = WHY THIS IS A SEPARATE CHANNEL FROM `qga` AND `ssh` ==========================
+
+        `easyvm-agent` (github.com/easydev-org/easyvm-agent) is one static binary that serves
+        `/healthz`, `/exec`, `/files`, `/file` and `/shutdown`, and builds for Windows, Linux, the
+        BSDs and macOS from the same source. A Windows guest that runs it needs no sshd, no
+        account and no qemu-guest-agent - which is exactly the guest that had none, and whose
+        desktop was plainly up while `qga`/`guest-ping` timed out for four rounds.
+
+        `path` is the agent's path with an optional query (`"/healthz"`, `"/exec"`). `body`, when
+        given, is serialised as JSON and POSTed; otherwise it is a GET. `token` is forwarded as
+        `X-Agent-Token` - the daemon holds no secret of its own, the same rule `ssh` follows.
+
+        THE ANSWER IS THE AGENT'S OWN: `output` is its response body verbatim (so `/exec` gives
+        `{"code":0,"stdout":"...","stderr":""}`), and `status` is its HTTP status. A proxy that
+        parsed and re-shaped it would be a second definition of the agent's contract.
+        """
+        payload: dict[str, Any] = {"command": "agent", "text": path,
+                                   "timeout_sec": int(timeout)}
+        if body is not None:
+            payload["agent_body"] = json.dumps(body) if not isinstance(body, str) else body
+        if token:
+            payload["agent_token"] = token
+        doc = await self._post(payload, timeout=max(timeout, 30))
+        return CommandResult(status=int(doc.get("status") or 0), output=doc.get("output") or "")
+
     async def adb(self, command: str, *, serial: str = "", privileged: bool = False,
                   timeout: float = 120.0) -> CommandResult:
         """Run one shell command over Android Debug Bridge, and return its output and status.
