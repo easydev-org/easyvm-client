@@ -55,7 +55,6 @@ RUN apt-get update \
       ca-certificates \
       xz-utils \
       zstd \
-      docker.io \
  && rm -rf /var/lib/apt/lists/*
 
 # = libguestfs, FOR `virt-customize`, AND THE KERNEL IT BOOTS ITS APPLIANCE WITH ==========
@@ -96,6 +95,17 @@ RUN pip install --no-cache-dir .
 # NEITHER its qemu-system NOR its 8 GiB appliance is baked into this image. This image only needs a docker
 # CLI to launch that container; stage-python mounts the host socket for the disk-config step. If docker is
 # unavailable, disk-config falls back to guestfish (libguestfs, below) which this image already carries.
+
+# = THE DOCKER CLI (static), TO LAUNCH THE easyfsmod RUNTIME IMAGE ========================
+# The apt `docker.io` package drags in a full daemon + grub and fails on the overlay fs. We only need the
+# CLIENT, to talk to the host daemon through the mounted socket, so the static CLI binary is enough.
+ARG DOCKER_CLI_VERSION=27.3.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
+      | tar -xz --strip-components=1 -C /usr/local/bin docker/docker \
+ && docker --version \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
