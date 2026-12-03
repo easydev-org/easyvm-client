@@ -88,26 +88,20 @@ COPY pyproject.toml ./
 COPY easyvm ./easyvm
 RUN pip install --no-cache-dir .
 
-# = easyfsmod: THE DISK EDITOR THAT REPLACES THE HAND-WRITTEN guestfish CALLS ============
+# = easyfsmod: THE DISK EDITOR, DECOUPLED FROM THIS IMAGE AS FAR AS POSSIBLE =============
 #
-# `tools/disk-config.py` now writes the boot oneshot with `easyfsmod.Editor` instead of guestfish. That
-# library launches a qemu appliance DIRECTLY (like libguestfs depends on the system qemu), so this image
-# needs THREE things beyond what it had:
-#   * qemu-system-x86    the real machine binary (qemu-utils alone only has qemu-img);
-#   * easyfsmod          the thin driver library (no Python deps; from git, no wheel is published);
-#   * the debian appliance disk + kernel, at $EASYFSMOD_APPLIANCE_DIR/debian/{easyfsmod-debian.raw,vmlinuz}.
-#                        easyfsmod only reads a LOCAL appliance (it never pulls), so CI stages them into
-#                        the build context (appliance/debian/) from ghcr before `docker build`.
-# btrfs-progs/xfsprogs are already installed above for libguestfs, and the appliance's own guest installs
-# them on first use - so the disk edit works for ext4/xfs/btrfs, our only Linux filesystems.
+# `tools/disk-config.py` writes the boot oneshot with `easyfsmod` (an appliance microvm + easyvm-agent)
+# instead of guestfish. To keep the heavy part OUT of this image:
+#   * ONLY the thin driver is installed here: the `easyfsmod` library (no Python deps) and
+#     `qemu-system-x86` (qemu-utils alone has only qemu-img). ~150 MB.
+#   * THE APPLIANCE DISK + KERNEL (8 GiB raw, 107 MB zstd) is NOT baked in. `tools/disk-config.py`
+#     pulls it from ghcr at run time into $WORK (the client already pulls disks via easyvm.oci), so the
+#     image does not carry a version-pinned 8 GiB blob that drifts from the published appliance.
+# libguestfs stays as the guestfish fallback if easyfsmod or its appliance is unavailable.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends qemu-system-x86 \
  && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir "git+https://github.com/easydev-org/easyeditfs.git@main"
-ENV EASYFSMOD_APPLIANCE_DIR=/opt/easyfsmod
-# CI fills appliance/debian/ (easyfsmod-debian.raw + vmlinuz); an empty dir keeps a plain build working
-# (a leg then falls back to guestfish if the appliance is absent - see tools/disk-config.py).
-COPY appliance/ /opt/easyfsmod/
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
