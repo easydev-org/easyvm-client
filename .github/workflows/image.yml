@@ -59,6 +59,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: stage the debian appliance (disk + kernel) into the build context
+        # easyfsmod reads a LOCAL appliance and never pulls, so it is baked into the image here: pull the
+        # published appliance disk+kernel from ghcr, unfold the disk (zstd -d --sparse -> easyfsmod-debian.raw),
+        # and place both under appliance/debian/ for the Dockerfile's `COPY appliance/`. An EMPTY dir is
+        # created first so a failed pull still leaves the Dockerfile COPY valid (a leg then falls back to
+        # guestfish - tools/disk-config.py checks for the appliance).
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p appliance/debian
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          reg = Registry("ghcr.io", "easydev-org/easyfsmod", token=os.environ["GITHUB_TOKEN"])
+          d = pathlib.Path("appliance/debian")
+          # pull unfolds a +zstd disk in place (by magic); ask for .raw. Kernel is plain.
+          reg.pull("easyfsmod-debian-disk", d / "easyfsmod-debian-disk.raw.zst")
+          reg.pull("easyfsmod-debian-kernel", d / "vmlinuz")
+          # normalise to the names easyfsmod looks for: easyfsmod-debian.raw + vmlinuz
+          zst = d / "easyfsmod-debian-disk.raw.zst"
+          if zst.exists() and not (d / "easyfsmod-debian.raw").exists():
+              os.rename(zst, d / "easyfsmod-debian.raw")   # pull already unfolded it to raw bytes
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          assert (d / "easyfsmod-debian.raw").exists() and (d / "vmlinuz").exists(), "appliance staging failed"
+          PY
+          ls -l appliance/debian
+
       - name: build
         run: |
           set -eu
@@ -96,6 +125,37 @@ jobs:
             'LIBGUESTFS_BACKEND=direct libguestfs-test-tool 2>&1 | tail -3' \
             || docker run --rm --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" -c \
             'LIBGUESTFS_BACKEND=direct libguestfs-test-tool 2>&1 | tail -3'
+
+      - name: easyfsmod must launch its appliance and edit a disk, or the disk-config step cannot work
+        # `tools/disk-config.py` now edits the disk with easyfsmod. Prove, at build time, that the image can
+        # START its baked debian appliance and edit a throwaway disk - so a leg is not the first to find out.
+        # Tries KVM then TCG. Builds a tiny btrfs disk with @ inside the appliance and writes into it.
+        run: |
+          set -eu
+          cat > /tmp/easyfsmod-probe.py <<'PY'
+          import pathlib, subprocess
+          from easyfsmod import Editor
+          w = pathlib.Path("/tmp/probe"); w.mkdir(parents=True, exist_ok=True)
+          disk = w / "d.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",str(disk),"512M"],check=True)
+          with Editor(str(w), fs="btrfs") as ed:
+              ed.open(str(disk)).mkfs()
+              ed.run("mkdir -p /mnt"); assert ed.run("mount /dev/vdb /mnt")[0]==0
+              ed.run("btrfs subvolume create /mnt/@"); ed.run("btrfs subvolume set-default /mnt/@")
+              ed.run("umount /mnt"); ed.close(str(w/"seeded.raw"), format="raw", sparse=True)
+          with Editor(str(w), fs="btrfs") as ed:
+              ed.open(str(w/"seeded.raw"), format="raw")
+              ed.run("mkdir -p /mnt")
+              assert ed.run("mount -o subvol=@ /dev/vdb /mnt")[0]==0
+              ed.write("/etc/probe", "OK\n", mode=0o755)
+              assert ed.read("/etc/probe").decode()=="OK\n"
+              ed.run("umount /mnt"); ed.close(str(w/"out.raw"), format="raw", sparse=True)
+          print("easyfsmod OK: appliance booted and edited a btrfs @ disk")
+          PY
+          docker run --rm --device /dev/kvm -v /tmp/easyfsmod-probe.py:/p.py:ro \
+            --entrypoint python3 "ghcr.io/${{ github.repository }}:$tag" /p.py \
+            || docker run --rm -v /tmp/easyfsmod-probe.py:/p.py:ro \
+            --entrypoint python3 "ghcr.io/${{ github.repository }}:$tag" /p.py
 
       - uses: docker/login-action@v3
         with:

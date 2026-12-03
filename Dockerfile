@@ -88,6 +88,27 @@ COPY pyproject.toml ./
 COPY easyvm ./easyvm
 RUN pip install --no-cache-dir .
 
+# = easyfsmod: THE DISK EDITOR THAT REPLACES THE HAND-WRITTEN guestfish CALLS ============
+#
+# `tools/disk-config.py` now writes the boot oneshot with `easyfsmod.Editor` instead of guestfish. That
+# library launches a qemu appliance DIRECTLY (like libguestfs depends on the system qemu), so this image
+# needs THREE things beyond what it had:
+#   * qemu-system-x86    the real machine binary (qemu-utils alone only has qemu-img);
+#   * easyfsmod          the thin driver library (no Python deps; from git, no wheel is published);
+#   * the debian appliance disk + kernel, at $EASYFSMOD_APPLIANCE_DIR/debian/{easyfsmod-debian.raw,vmlinuz}.
+#                        easyfsmod only reads a LOCAL appliance (it never pulls), so CI stages them into
+#                        the build context (appliance/debian/) from ghcr before `docker build`.
+# btrfs-progs/xfsprogs are already installed above for libguestfs, and the appliance's own guest installs
+# them on first use - so the disk edit works for ext4/xfs/btrfs, our only Linux filesystems.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends qemu-system-x86 \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir "git+https://github.com/easydev-org/easyeditfs.git@main"
+ENV EASYFSMOD_APPLIANCE_DIR=/opt/easyfsmod
+# CI fills appliance/debian/ (easyfsmod-debian.raw + vmlinuz); an empty dir keeps a plain build working
+# (a leg then falls back to guestfish if the appliance is absent - see tools/disk-config.py).
+COPY appliance/ /opt/easyfsmod/
+
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
