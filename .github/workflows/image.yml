@@ -79,6 +79,11 @@ jobs:
           docker run --rm --entrypoint python3 "ghcr.io/${{ github.repository }}:$tag" -c \
             'import aiohttp, easyvm.asyncvm; print("async transport", aiohttp.__version__)'
 
+      - name: docker CLI must be in the image (disk-config runs easyfsmod as a container)
+        run: |
+          set -eu
+          docker run --rm --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" -c 'docker --version'
+
       - name: tesseract and qemu-img must be in the image
         run: |
           set -eu
@@ -96,52 +101,6 @@ jobs:
             'LIBGUESTFS_BACKEND=direct libguestfs-test-tool 2>&1 | tail -3' \
             || docker run --rm --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" -c \
             'LIBGUESTFS_BACKEND=direct libguestfs-test-tool 2>&1 | tail -3'
-
-      - name: easyfsmod must pull its appliance and edit a disk, or the disk-config step cannot work
-        # `tools/disk-config.py` edits the disk with easyfsmod, and the appliance is NOT baked into this
-        # image - it is pulled from ghcr at run time into $WORK/debian (see tools/disk-config.py). Prove
-        # exactly that here: pull the appliance inside the container, boot it, and edit a btrfs @ disk.
-        # KVM first, then TCG.
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          cat > /tmp/easyfsmod-probe.sh <<'SH'
-          set -eu
-          python3 - <<'PY'
-          import os, pathlib, subprocess
-          from easyvm.oci import Registry
-          from easyfsmod import Editor
-          w = pathlib.Path("/tmp/probe"); w.mkdir(parents=True, exist_ok=True)
-          # pull the appliance into <work>/debian, the names easyfsmod looks for
-          d = w / "debian"; d.mkdir(parents=True, exist_ok=True)
-          reg = Registry("ghcr.io", "easydev-org/easyfsmod", token=os.environ.get("GITHUB_TOKEN",""))
-          reg.pull("easyfsmod-debian-disk", d / "easyfsmod-debian-disk.raw.zst")
-          reg.pull("easyfsmod-debian-kernel", d / "vmlinuz")
-          zst = d / "easyfsmod-debian-disk.raw.zst"
-          if zst.exists() and not (d/"easyfsmod-debian.raw").exists():
-              os.rename(zst, d/"easyfsmod-debian.raw")
-          disk = w / "d.qcow2"
-          subprocess.run(["qemu-img","create","-f","qcow2",str(disk),"512M"],check=True)
-          with Editor(str(w), fs="btrfs") as ed:
-              ed.open(str(disk)).mkfs()
-              ed.run("mkdir -p /mnt"); assert ed.run("mount /dev/vdb /mnt")[0]==0
-              ed.run("btrfs subvolume create /mnt/@"); ed.run("btrfs subvolume set-default /mnt/@")
-              ed.run("umount /mnt"); ed.close(str(w/"seeded.raw"), format="raw", sparse=True)
-          with Editor(str(w), fs="btrfs") as ed:
-              ed.open(str(w/"seeded.raw"), format="raw")
-              ed.run("mkdir -p /mnt")
-              assert ed.run("mount -o subvol=@ /dev/vdb /mnt")[0]==0
-              ed.write("/etc/probe", "OK\n", mode=0o755)
-              assert ed.read("/etc/probe").decode()=="OK\n"
-              ed.run("umount /mnt"); ed.close(str(w/"out.raw"), format="raw", sparse=True)
-          print("easyfsmod OK: pulled appliance, booted it, edited a btrfs @ disk")
-          PY
-          SH
-          docker run --rm --device /dev/kvm -e GITHUB_TOKEN -v /tmp/easyfsmod-probe.sh:/p.sh:ro \
-            --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" /p.sh \
-            || docker run --rm -e GITHUB_TOKEN -v /tmp/easyfsmod-probe.sh:/p.sh:ro \
-            --entrypoint sh "ghcr.io/${{ github.repository }}:$tag" /p.sh
 
       - uses: docker/login-action@v3
         with:

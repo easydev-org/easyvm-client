@@ -55,6 +55,7 @@ RUN apt-get update \
       ca-certificates \
       xz-utils \
       zstd \
+      docker.io \
  && rm -rf /var/lib/apt/lists/*
 
 # = libguestfs, FOR `virt-customize`, AND THE KERNEL IT BOOTS ITS APPLIANCE WITH ==========
@@ -88,20 +89,13 @@ COPY pyproject.toml ./
 COPY easyvm ./easyvm
 RUN pip install --no-cache-dir .
 
-# = easyfsmod: THE DISK EDITOR, DECOUPLED FROM THIS IMAGE AS FAR AS POSSIBLE =============
+# = easyfsmod RUNS FROM ITS OWN RUNTIME IMAGE, NOT FROM THIS ONE ==========================
 #
-# `tools/disk-config.py` writes the boot oneshot with `easyfsmod` (an appliance microvm + easyvm-agent)
-# instead of guestfish. To keep the heavy part OUT of this image:
-#   * ONLY the thin driver is installed here: the `easyfsmod` library (no Python deps) and
-#     `qemu-system-x86` (qemu-utils alone has only qemu-img). ~150 MB.
-#   * THE APPLIANCE DISK + KERNEL (8 GiB raw, 107 MB zstd) is NOT baked in. `tools/disk-config.py`
-#     pulls it from ghcr at run time into $WORK (the client already pulls disks via easyvm.oci), so the
-#     image does not carry a version-pinned 8 GiB blob that drifts from the published appliance.
-# libguestfs stays as the guestfish fallback if easyfsmod or its appliance is unavailable.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends qemu-system-x86 \
- && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir "git+https://github.com/easydev-org/easyeditfs.git@main"
+# `tools/disk-config.py` edits the disk with easyfsmod, but by RUNNING
+# `ghcr.io/easydev-org/easyfsmod:debian` as a container (`--volumes-from` the job to share the disk) - so
+# NEITHER its qemu-system NOR its 8 GiB appliance is baked into this image. This image only needs a docker
+# CLI to launch that container; stage-python mounts the host socket for the disk-config step. If docker is
+# unavailable, disk-config falls back to guestfish (libguestfs, below) which this image already carries.
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
