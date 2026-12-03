@@ -60,7 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     except GuestfsError as e:
         sys.stderr.write("easyvm-guestfs: %s\n" % e)
         return 1
-    print(result)
+    # NOT `print`: this package forbids a bare print because it BLOCK-BUFFERS under a pipe, and a
+    # caller that reads the result while the process is still running then sees nothing. A
+    # `sys.stdout.write` with an explicit flush is the same output without that trap.
+    sys.stdout.write(str(result) + "\n")
+    sys.stdout.flush()
     return 0
 
 
